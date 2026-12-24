@@ -1,0 +1,1423 @@
+#!/usr/bin/env python3
+"""Raw ARM64 + 128-bit NEON machine-code emitter for Koopman & Durbin (2000)
+Univariate Sequential State-Space Kalman Filter, Durbin & Koopman (2012) Smoother,
+and High-Throughput Batch Log-Likelihood Sweep.
+
+Zero clang, zero as, zero ld, zero libc, zero libm: emits raw 32-bit AArch64
+machine-code words directly into a standalone, SHA-256 ad-hoc signed macOS
+ARM64 Mach-O executable (`dist/kalman_arm64`, <= 64 KiB).
+
+CLI:
+  dist/kalman_arm64 <input.bin> <output.bin>
+"""
+
+from __future__ import annotations
+
+import math
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from silicon.arm64 import FP, LR, SP, Arm64Asm
+from silicon.macho import emit_macho_arm64
+from silicon.runtime_helpers import (
+    emit_exit,
+    emit_mmap_anon,
+    emit_open_lseek_mmap_ro_subroutine,
+    emit_print_f64_subroutine,
+    emit_print_newline,
+    emit_print_u64_subroutine,
+    emit_write_file_subroutine,
+    emit_write_literal,
+)
+
+KALMAN_MAGIC = 0x31304E414D4C414B  # b"KALMAN01" little-endian
+
+# Context struct byte offsets (pointed to by callee-saved X19)
+CTX_T = 0x00
+CTX_P = 0x08
+CTX_M = 0x10
+CTX_MM = 0x18
+CTX_MODE = 0x20
+CTX_NEVALS = 0x28
+CTX_PARAM_BYTES = 0x30
+CTX_Y_PTR = 0x38
+CTX_PARAMS_BASE = 0x40
+CTX_OUT_BUF = 0x48
+CTX_OUT_BYTES = 0x50
+CTX_A_PTR = 0x58
+CTX_P_PTR = 0x60
+CTX_G_PTR = 0x68
+CTX_K_VEC = 0x70
+CTX_A_TMP = 0x78
+CTX_W_MAT = 0x80
+CTX_A_PRED_HIST = 0x88
+CTX_P_PRED_HIST = 0x90
+CTX_A_FILT_OUT = 0x98
+CTX_A_SM_OUT = 0xA0
+CTX_V_OUT = 0xA8
+CTX_F_OUT = 0xB0
+CTX_FINV_HIST = 0xB8
+CTX_K_HIST = 0xC0
+CTX_R_VEC = 0xC8
+CTX_R_TMP = 0xD0
+CTX_Z_PTR = 0xD8
+CTX_D_PTR = 0xE0
+CTX_H_PTR = 0xE8
+CTX_TMAT_PTR = 0xF0
+CTX_C_PTR = 0xF8
+CTX_QSTAR_PTR = 0x100
+CTX_A1_PTR = 0x108
+CTX_P1_PTR = 0x110
+CTX_N_OBS = 0x118
+CTX_OUT_PATH = 0x120
+CTX_COMPUTE_NS = 0x128
+CTX_CNTFRQ = 0x130
+CTX_SIZE = 0x140
+
+
+def _align16_reg(asm: Arm64Asm, reg: int) -> None:
+    """Round unsigned byte count in `reg` up to a multiple of 16."""
+    asm.add_imm(reg, reg, 15)
+    asm.lsr_imm(reg, reg, 4)
+    asm.lsl_imm(reg, reg, 4)
+
+
+def _emit_inline_dot(
+    asm: Arm64Asm,
+    ptr_a: int,
+    ptr_b: int,
+    cnt_reg: int,
+    dst_d: int,
+    tag: str,
+    tmp_a: int = 0,
+    tmp_b: int = 1,
+    tmp_n: int = 2,
+) -> None:
+    """Emit zero-call inline 128-bit NEON FP64 dot product -> dst_d."""
+    if tmp_a != ptr_a:
+        asm.mov(tmp_a, ptr_a)
+    if tmp_b != ptr_b:
+        asm.mov(tmp_b, ptr_b)
+    if tmp_n != cnt_reg:
+        asm.mov(tmp_n, cnt_reg)
+
+    asm.eor_v16b(0, 0, 0)
+    asm.eor_v16b(3, 3, 3)
+
+    l4 = f"_id4_{tag}"
+    lm = f"_idm_{tag}"
+    lh = f"_idh_{tag}"
+    ld = f"_idd_{tag}"
+
+    asm.label(l4)
+    asm.cmp_imm(tmp_n, 4)
+    asm.b_cond("lo", lm)
+    asm.ldp_q_post(1, 4, tmp_a, 32)
+    asm.ldp_q_post(2, 5, tmp_b, 32)
+    asm.fmla_2d(0, 1, 2)
+    asm.fmla_2d(3, 4, 5)
+    asm.sub_imm(tmp_n, tmp_n, 4)
+    asm.b(l4)
+
+    asm.label(lm)
+    asm.fadd_2d(0, 0, 3)
+    asm.cmp_imm(tmp_n, 2)
+    asm.b_cond("lo", lh)
+    asm.ldr_q_post(1, tmp_a, 16)
+    asm.ldr_q_post(2, tmp_b, 16)
+    asm.fmla_2d(0, 1, 2)
+    asm.sub_imm(tmp_n, tmp_n, 2)
+
+    asm.label(lh)
+    asm.faddp_d(dst_d, 0)
+    asm.cbz(tmp_n, ld)
+    asm.ldr_d(1, tmp_a, 0)
+    asm.ldr_d(2, tmp_b, 0)
+    asm.fmadd_d(dst_d, 1, 2, dst_d)
+    asm.label(ld)
+
+
+def emit_log_f64_subroutine(asm: Arm64Asm) -> None:
+    """Exact IEEE-754 FP64 natural logarithm ln(D0) -> D0 (zero libm, < 1 ULP error).
+
+    Range reduction: x = 2^k * m with m in [sqrt(2)/2, sqrt(2)].
+    Let u = (m - 1) / (m + 1), |u| <= 0.171573, s = u^2 <= 0.029437.
+    Vectorized NEON Estrin evaluation of P(s) = sum_{k=1}^9 s^{k-1}/(2k+1):
+      V4 = [1/3, 1/7] + [1/5, 1/9] * s
+      V5 = [1/11, 1/15] + [1/13, 1/17] * s + [0, 1/19] * s^2
+      V4 = V4 + V5 * s^4
+      P(s) = V4[0] + V4[1] * s^2
+    Only 3 NEON fmla.2d + 1 scalar fmadd_d (half the critical-path latency of Horner!).
+    Cody-Waite split ln(2) = LN2_HI + LN2_LO preserves full 53-bit precision.
+    """
+    asm.add_f64_const("_c_two54", float(1 << 54))
+    asm.add_f64_const("_c_sqrt2", math.sqrt(2.0))
+    asm.add_f64_const("_c_half", 0.5)
+    asm.add_f64_const("_c_one", 1.0)
+    asm.add_f64x2_const("_c_v3_7", 1.0 / 3.0, 1.0 / 7.0)
+    asm.add_f64x2_const("_c_v5_9", 1.0 / 5.0, 1.0 / 9.0)
+    asm.add_f64x2_const("_c_v11_15", 1.0 / 11.0, 1.0 / 15.0)
+    asm.add_f64x2_const("_c_v13_17", 1.0 / 13.0, 1.0 / 17.0)
+    asm.add_f64x2_const("_c_v0_19", 0.0, 1.0 / 19.0)
+    ln2_hi = 0.693147180369123816490
+    ln2_lo = math.log(2.0) - ln2_hi
+    asm.add_f64_const("_c_ln2_hi", ln2_hi)
+    asm.add_f64_const("_c_ln2_lo", ln2_lo)
+
+    asm.label("_log_f64")
+    asm.fmov_x_d(0, 0)
+    asm.ubfx(1, 0, 52, 11)
+    asm.cbnz(1, "_log_normal")
+    asm.ldr_d_lit(1, "_c_two54")
+    asm.fmul_d(0, 0, 1)
+    asm.fmov_x_d(0, 0)
+    asm.ubfx(1, 0, 52, 11)
+    asm.sub_imm(1, 1, 1077)
+    asm.b("_log_have_k")
+
+    asm.label("_log_normal")
+    asm.sub_imm(1, 1, 1023)
+
+    asm.label("_log_have_k")
+    asm.ubfx(2, 0, 0, 52)
+    asm.movz(3, 0x3FF0, 48)
+    asm.orr_reg(2, 2, 3)
+    asm.fmov_d_x(1, 2)  # D1 = m in [1, 2)
+
+    asm.ldr_d_lit(2, "_c_sqrt2")
+    asm.fcmp_d(1, 2)
+    asm.b_cond("le", "_log_in_range")
+    asm.ldr_d_lit(3, "_c_half")
+    asm.fmul_d(1, 1, 3)
+    asm.add_imm(1, 1, 1)
+
+    asm.label("_log_in_range")
+    asm.ldr_d_lit(2, "_c_one")
+    asm.fsub_d(3, 1, 2)
+    asm.fadd_d(4, 1, 2)
+    asm.fdiv_d(2, 3, 4)         # D2 = u
+    asm.fmul_d(3, 2, 2)         # D3 = s = u^2
+    asm.fmul_d(1, 3, 3)         # D1 = s2 = s^2
+    asm.dup_2d_elem0(3, 3)      # V3 = [s, s]
+    asm.dup_2d_elem0(6, 1)      # V6 = [s2, s2]
+
+    # Parallel NEON Estrin degree-19 evaluation
+    asm.ldr_q_lit(4, "_c_v3_7")
+    asm.ldr_q_lit(7, "_c_v5_9")
+    asm.fmla_2d(4, 7, 3)        # V4 = [c3 + c5*s, c7 + c9*s]
+
+    asm.ldr_q_lit(5, "_c_v11_15")
+    asm.ldr_q_lit(7, "_c_v13_17")
+    asm.fmla_2d(5, 7, 3)        # V5 = [c11 + c13*s, c15 + c17*s]
+    asm.ldr_q_lit(7, "_c_v0_19")
+    asm.fmla_2d(5, 7, 6)        # V5[1] += c19 * s2
+
+    asm.fmul_2d(7, 6, 6)        # V7 = [s4, s4]
+    asm.fmla_2d(4, 5, 7)        # V4 = [p0 + p2*s4, p1 + p3'*s4]
+
+    # Extract lane 1 of V4 into D5: P(s) = V4[0] + V4[1] * s2
+    asm.umov_x_d1(2, 4)
+    asm.fmov_d_x(5, 2)
+    asm.fmadd_d(4, 5, 1, 4)     # D4 = P(s)
+
+    # ln(m) = 2u + (2u * s) * P(s)
+    asm.fadd_d(2, 2, 2)         # D2 = 2u
+    asm.fmul_d(5, 2, 3)         # D5 = 2u * s (lane 0 of V3 is s)
+    asm.fmadd_d(0, 5, 4, 2)     # D0 = ln(m)
+
+    # Cody-Waite: ln(x) = k * LN2_HI + (k * LN2_LO + ln(m))
+    asm.scvtf_d_x(6, 1)
+    asm.ldr_d_lit(5, "_c_ln2_lo")
+    asm.fmadd_d(0, 6, 5, 0)
+    asm.ldr_d_lit(5, "_c_ln2_hi")
+    asm.fmadd_d(0, 6, 5, 0)
+    asm.ret()
+
+
+def emit_neon_kernels(asm: Arm64Asm) -> None:
+    """Emit leaf 128-bit NEON FP64 SIMD helper subroutines."""
+    asm.label("_neon_dot")
+    _emit_inline_dot(asm, 0, 1, 2, 0, "sub_dot")
+    asm.ret()
+
+    asm.label("_neon_axpy")
+    asm.dup_2d_elem0(3, 0)
+    asm.label("_naxpy_2")
+    asm.cmp_imm(2, 2)
+    asm.b_cond("lo", "_naxpy_tail")
+    asm.ldr_q(1, 0, 0)
+    asm.ldr_q_post(2, 1, 16)
+    asm.fmla_2d(1, 2, 3)
+    asm.str_q_post(1, 0, 16)
+    asm.sub_imm(2, 2, 2)
+    asm.b("_naxpy_2")
+    asm.label("_naxpy_tail")
+    asm.cbz(2, "_naxpy_done")
+    asm.ldr_d(1, 0, 0)
+    asm.ldr_d(2, 1, 0)
+    asm.fmadd_d(1, 2, 0, 1)
+    asm.str_d(1, 0, 0)
+    asm.label("_naxpy_done")
+    asm.ret()
+
+    asm.label("_neon_copy_f64")
+    asm.label("_ncpy_4")
+    asm.cmp_imm(2, 4)
+    asm.b_cond("lo", "_ncpy_2")
+    asm.ldp_q_post(0, 1, 1, 32)
+    asm.stp_q_post(0, 1, 0, 32)
+    asm.sub_imm(2, 2, 4)
+    asm.b("_ncpy_4")
+    asm.label("_ncpy_2")
+    asm.cmp_imm(2, 2)
+    asm.b_cond("lo", "_ncpy_tail")
+    asm.ldr_q_post(0, 1, 16)
+    asm.str_q_post(0, 0, 16)
+    asm.sub_imm(2, 2, 2)
+    asm.label("_ncpy_tail")
+    asm.cbz(2, "_ncpy_done")
+    asm.ldr_d(0, 1, 0)
+    asm.str_d(0, 0, 0)
+    asm.label("_ncpy_done")
+    asm.ret()
+
+    asm.label("_neon_zero_f64")
+    asm.eor_v16b(0, 0, 0)
+    asm.label("_nzero_4")
+    asm.cmp_imm(1, 4)
+    asm.b_cond("lo", "_nzero_2")
+    asm.stp_q_post(0, 0, 0, 32)
+    asm.sub_imm(1, 1, 4)
+    asm.b("_nzero_4")
+    asm.label("_nzero_2")
+    asm.cmp_imm(1, 2)
+    asm.b_cond("lo", "_nzero_tail")
+    asm.str_q_post(0, 0, 16)
+    asm.sub_imm(1, 1, 2)
+    asm.label("_nzero_tail")
+    asm.cbz(1, "_nzero_done")
+    asm.str_d(0, 0, 0)
+    asm.label("_nzero_done")
+    asm.ret()
+
+
+def emit_bind_params_subroutine(asm: Arm64Asm) -> None:
+    """Bind parameter block base X0 into ctx[CTX_Z_PTR .. CTX_P1_PTR]."""
+    asm.label("_bind_params")
+    asm.ldr(1, 19, CTX_P)
+    asm.ldr(2, 19, CTX_M)
+    asm.ldr(3, 19, CTX_MM)
+
+    asm.str(0, 19, CTX_Z_PTR)
+    asm.mul(4, 1, 2)
+    asm.add(0, 0, 4, 3)
+
+    asm.str(0, 19, CTX_D_PTR)
+    asm.add(0, 0, 1, 3)
+
+    asm.str(0, 19, CTX_H_PTR)
+    asm.add(0, 0, 1, 3)
+
+    asm.str(0, 19, CTX_TMAT_PTR)
+    asm.add(0, 0, 3, 3)
+
+    asm.str(0, 19, CTX_C_PTR)
+    asm.add(0, 0, 2, 3)
+
+    asm.str(0, 19, CTX_QSTAR_PTR)
+    asm.add(0, 0, 3, 3)
+
+    asm.str(0, 19, CTX_A1_PTR)
+    asm.add(0, 0, 2, 3)
+
+    asm.str(0, 19, CTX_P1_PTR)
+    asm.ret()
+
+
+def emit_kalman_filter_subroutine(asm: Arm64Asm) -> None:
+    """High-throughput Koopman & Durbin (2000) Univariate Sequential Kalman Filter
+    in raw ARM64 + 128-bit NEON FP64 SIMD.
+
+    Micro-architectural highlights (100% general for any T, p, m >= 1):
+      - 2-row shared-load NEON g = P * z_i and rank-1 P -= K * g^T downdate (fmls.2d)
+      - 2-row x 4-col register-blocked NEON W = T * P (4 concurrent FMA chains in V0,V3,V16,V17)
+      - Dual-j shared-W symmetric NEON P_next = W * T^T + Q*
+      - Vectorized NEON Estrin ln(F) (< 1 ULP, zero libm)
+    """
+    asm.add_f64_const("_c_log2pi", math.log(2.0 * math.pi))
+    asm.add_f64_const("_c_neghalf", -0.5)
+
+    asm.label("_kalman_filter")
+    asm.stp_pre(FP, LR, SP, -16)
+    asm.stp_pre(20, 21, SP, -16)
+    asm.stp_pre(22, 23, SP, -16)
+    asm.stp_pre(24, 25, SP, -16)
+    asm.stp_pre(26, 27, SP, -16)
+    asm.stp_pre(28, 19, SP, -16)
+    asm.sub_imm(SP, SP, 48)
+    asm.stp_d(8, 9, SP, 0)
+    asm.stp_d(10, 11, SP, 16)
+    asm.stp_d(12, 13, SP, 32)
+
+    asm.mov(25, 0)              # x25 = save_history
+    asm.ldr(21, 19, CTX_T)      # x21 = T
+    asm.ldr(22, 19, CTX_P)      # x22 = p
+    asm.ldr(23, 19, CTX_M)      # x23 = m
+
+    asm.ldr(0, 19, CTX_A_PTR)
+    asm.ldr(1, 19, CTX_A1_PTR)
+    asm.mov(2, 23)
+    asm.bl("_neon_copy_f64")
+
+    asm.ldr(0, 19, CTX_P_PTR)
+    asm.ldr(1, 19, CTX_P1_PTR)
+    asm.ldr(2, 19, CTX_MM)
+    asm.bl("_neon_copy_f64")
+
+    asm.eor_v16b(8, 8, 8)
+    asm.movz(26, 0)
+    asm.ldr_d_lit(12, "_c_log2pi")
+    asm.ldr_d_lit(13, "_c_neghalf")
+
+    # Outer time loop: t = 0 .. T-1
+    asm.movz(20, 0)
+    asm.label("_kf_t_loop")
+    asm.cmp(20, 21)
+    asm.b_cond("hs", "_kf_t_done")
+
+    asm.cbz(25, "_kf_no_save_pred")
+    asm.ldr(0, 19, CTX_A_PRED_HIST)
+    asm.mul(3, 20, 23)
+    asm.add(0, 0, 3, 3)
+    asm.ldr(1, 19, CTX_A_PTR)
+    asm.mov(2, 23)
+    asm.bl("_neon_copy_f64")
+
+    asm.ldr(0, 19, CTX_P_PRED_HIST)
+    asm.ldr(4, 19, CTX_MM)
+    asm.mul(3, 20, 4)
+    asm.add(0, 0, 3, 3)
+    asm.ldr(1, 19, CTX_P_PTR)
+    asm.mov(2, 4)
+    asm.bl("_neon_copy_f64")
+    asm.label("_kf_no_save_pred")
+
+    # Inner univariate observation loop: i = 0 .. p-1
+    asm.ldr(28, 19, CTX_Z_PTR)
+    asm.movz(24, 0)
+    asm.label("_kf_i_loop")
+    asm.cmp(24, 22)
+    asm.b_cond("hs", "_kf_i_done")
+
+    asm.mul(5, 20, 22)
+    asm.add(5, 5, 24)
+    asm.ldr(6, 19, CTX_Y_PTR)
+    asm.ldr_d_reg_lsl3(9, 6, 5)
+
+    asm.fcmp_d(9, 9)
+    asm.b_cond("vs", "_kf_obs_missing")
+
+    # 1) z_i^T a
+    asm.ldr(7, 19, CTX_A_PTR)
+    _emit_inline_dot(asm, 28, 7, 23, 0, "za")
+    asm.ldr(6, 19, CTX_D_PTR)
+    asm.ldr_d_reg_lsl3(1, 6, 24)
+    asm.fsub_d(9, 9, 1)
+    asm.fsub_d(9, 9, 0)
+
+    # 2) 2-row shared-z NEON g = P * z_i and F = H[i] + z_i^T g
+    asm.ldr(6, 19, CTX_H_PTR)
+    asm.ldr_d_reg_lsl3(10, 6, 24)
+    asm.ldr(8, 19, CTX_P_PTR)      # x8 = P[r, :]
+    asm.ldr(9, 19, CTX_G_PTR)      # x9 = &g[r]
+    asm.mov(10, 28)                # x10 = &z_i[r]
+    asm.lsl_imm(11, 23, 3)         # x11 = m_bytes
+    asm.mov(27, 23)                # x27 = rows remaining
+
+    asm.label("_kf_g2_loop")
+    asm.cmp_imm(27, 2)
+    asm.b_cond("lo", "_kf_g1_tail")
+    asm.mov(0, 8)                  # P[r, :]
+    asm.add(1, 8, 11)              # P[r+1, :]
+    asm.mov(2, 28)                 # z_i[:]
+    asm.mov(3, 23)                 # c remaining
+    asm.eor_v16b(0, 0, 0)          # acc row r
+    asm.eor_v16b(3, 3, 3)          # acc row r+1
+    asm.label("_kf_g2_c2")
+    asm.cmp_imm(3, 2)
+    asm.b_cond("lo", "_kf_g2_c1")
+    asm.ldr_q_post(1, 2, 16)       # shared z_i[c:c+2]
+    asm.ldr_q_post(2, 0, 16)       # P[r, c:c+2]
+    asm.ldr_q_post(4, 1, 16)       # P[r+1, c:c+2]
+    asm.fmla_2d(0, 2, 1)
+    asm.fmla_2d(3, 4, 1)
+    asm.sub_imm(3, 3, 2)
+    asm.b("_kf_g2_c2")
+    asm.label("_kf_g2_c1")
+    asm.faddp_d(0, 0)
+    asm.faddp_d(3, 3)
+    asm.cbz(3, "_kf_g2_st")
+    asm.ldr_d(1, 2, 0)
+    asm.ldr_d(2, 0, 0)
+    asm.ldr_d(4, 1, 0)
+    asm.fmadd_d(0, 2, 1, 0)
+    asm.fmadd_d(3, 4, 1, 3)
+    asm.label("_kf_g2_st")
+    asm.stp_d_post(0, 3, 9, 16)    # store g[r], g[r+1]
+    asm.ldp_d_post(1, 2, 10, 16)   # load z_i[r], z_i[r+1]
+    asm.fmadd_d(10, 1, 0, 10)
+    asm.fmadd_d(10, 2, 3, 10)
+    asm.add(8, 8, 11, 1)           # P += 2 * m_bytes
+    asm.sub_imm(27, 27, 2)
+    asm.b("_kf_g2_loop")
+
+    asm.label("_kf_g1_tail")
+    asm.cbz(27, "_kf_g_done")
+    _emit_inline_dot(asm, 8, 28, 23, 0, "pz1")
+    asm.str_d(0, 9, 0)
+    asm.ldr_d(1, 10, 0)
+    asm.fmadd_d(10, 1, 0, 10)
+    asm.label("_kf_g_done")
+
+    asm.fcmp_d_zero(10)
+    asm.b_cond("le", "_kf_obs_zero_F")
+
+    asm.ldr_d_lit(1, "_c_one")
+    asm.fdiv_d(11, 1, 10)
+
+    asm.fmov_d(0, 10)
+    asm.bl("_log_f64")
+    asm.fadd_d(0, 0, 12)
+    asm.fmul_d(1, 9, 9)
+    asm.fmadd_d(0, 1, 11, 0)
+    asm.fmadd_d(8, 0, 13, 8)
+    asm.add_imm(26, 26, 1)
+
+    # 3) Fused NEON K = g * Finv AND a += K * v
+    asm.ldr(0, 19, CTX_K_VEC)
+    asm.ldr(1, 19, CTX_A_PTR)
+    asm.ldr(2, 19, CTX_G_PTR)
+    asm.mov(3, 23)
+    asm.dup_2d_elem0(4, 11)
+    asm.dup_2d_elem0(5, 9)
+    asm.label("_kf_ks2")
+    asm.cmp_imm(3, 2)
+    asm.b_cond("lo", "_kf_kst")
+    asm.ldr_q_post(2, 2, 16)
+    asm.fmul_2d(2, 2, 4)
+    asm.str_q_post(2, 0, 16)
+    asm.ldr_q(3, 1, 0)
+    asm.fmla_2d(3, 2, 5)
+    asm.str_q_post(3, 1, 16)
+    asm.sub_imm(3, 3, 2)
+    asm.b("_kf_ks2")
+    asm.label("_kf_kst")
+    asm.cbz(3, "_kf_ksd")
+    asm.ldr_d(2, 2, 0)
+    asm.fmul_d(2, 2, 11)
+    asm.str_d(2, 0, 0)
+    asm.ldr_d(3, 1, 0)
+    asm.fmadd_d(3, 2, 9, 3)
+    asm.str_d(3, 1, 0)
+    asm.label("_kf_ksd")
+
+    # 4) 2-row shared-g NEON rank-1 downdate: P[r:r+2, :] -= K[r:r+2] * g[:]
+    asm.ldr(8, 19, CTX_P_PTR)      # x8 = P[r, :]
+    asm.ldr(9, 19, CTX_K_VEC)      # x9 = &K[r]
+    asm.ldr(10, 19, CTX_G_PTR)     # x10 = g base
+    asm.lsl_imm(11, 23, 3)         # x11 = m_bytes
+    asm.mov(27, 23)                # rows remaining
+
+    asm.label("_kf_dd2_r")
+    asm.cmp_imm(27, 2)
+    asm.b_cond("lo", "_kf_dd1_r")
+    asm.ldp_d_post(0, 1, 9, 16)    # D0 = K[r], D1 = K[r+1]
+    asm.dup_2d_elem0(2, 0)         # V2 = [K[r], K[r]]
+    asm.dup_2d_elem0(3, 1)         # V3 = [K[r+1], K[r+1]]
+    asm.mov(0, 8)                  # P[r, :]
+    asm.add(1, 8, 11)              # P[r+1, :]
+    asm.mov(2, 10)                 # g[:]
+    asm.mov(3, 23)                 # cols remaining
+    asm.label("_kf_dd2_c4")
+    asm.cmp_imm(3, 4)
+    asm.b_cond("lo", "_kf_dd2_c2")
+    asm.ldp_q_post(4, 5, 2, 32)    # shared g[c..c+3]
+    asm.ldp_q(6, 7, 0, 0)
+    asm.fmls_2d(6, 4, 2)
+    asm.fmls_2d(7, 5, 2)
+    asm.stp_q_post(6, 7, 0, 32)
+    asm.ldp_q(16, 17, 1, 0)
+    asm.fmls_2d(16, 4, 3)
+    asm.fmls_2d(17, 5, 3)
+    asm.stp_q_post(16, 17, 1, 32)
+    asm.sub_imm(3, 3, 4)
+    asm.b("_kf_dd2_c4")
+    asm.label("_kf_dd2_c2")
+    asm.cmp_imm(3, 2)
+    asm.b_cond("lo", "_kf_dd2_c1")
+    asm.ldr_q_post(4, 2, 16)
+    asm.ldr_q(6, 0, 0)
+    asm.fmls_2d(6, 4, 2)
+    asm.str_q_post(6, 0, 16)
+    asm.ldr_q(16, 1, 0)
+    asm.fmls_2d(16, 4, 3)
+    asm.str_q_post(16, 1, 16)
+    asm.sub_imm(3, 3, 2)
+    asm.label("_kf_dd2_c1")
+    asm.cbz(3, "_kf_dd2_next")
+    asm.ldr_d(4, 2, 0)
+    asm.ldr_d(6, 0, 0)
+    asm.fmsub_d(6, 4, 0, 6)
+    asm.str_d(6, 0, 0)
+    asm.ldr_d(16, 1, 0)
+    asm.fmsub_d(16, 4, 1, 16)
+    asm.str_d(16, 1, 0)
+    asm.label("_kf_dd2_next")
+    asm.add(8, 8, 11, 1)
+    asm.sub_imm(27, 27, 2)
+    asm.b("_kf_dd2_r")
+
+    asm.label("_kf_dd1_r")
+    asm.cbz(27, "_kf_dd_done")
+    asm.ldr_d(0, 9, 0)
+    asm.dup_2d_elem0(3, 0)
+    asm.mov(1, 10)
+    asm.mov(2, 23)
+    asm.label("_kf_dd1_c2")
+    asm.cmp_imm(2, 2)
+    asm.b_cond("lo", "_kf_dd1_c1")
+    asm.ldr_q(4, 8, 0)
+    asm.ldr_q_post(6, 1, 16)
+    asm.fmls_2d(4, 6, 3)
+    asm.str_q_post(4, 8, 16)
+    asm.sub_imm(2, 2, 2)
+    asm.b("_kf_dd1_c2")
+    asm.label("_kf_dd1_c1")
+    asm.cbz(2, "_kf_dd_done")
+    asm.ldr_d(4, 8, 0)
+    asm.ldr_d(6, 1, 0)
+    asm.fmsub_d(4, 6, 0, 4)
+    asm.str_d(4, 8, 0)
+    asm.label("_kf_dd_done")
+
+    # Save observation history if mode 0
+    asm.cbz(25, "_kf_i_next")
+    asm.mul(5, 20, 22)
+    asm.add(5, 5, 24)
+    asm.ldr(6, 19, CTX_V_OUT)
+    asm.str_d_reg_lsl3(9, 6, 5)
+    asm.ldr(6, 19, CTX_F_OUT)
+    asm.str_d_reg_lsl3(10, 6, 5)
+    asm.ldr(6, 19, CTX_FINV_HIST)
+    asm.str_d_reg_lsl3(11, 6, 5)
+    asm.ldr(0, 19, CTX_K_HIST)
+    asm.mul(7, 5, 23)
+    asm.add(0, 0, 7, 3)
+    asm.ldr(1, 19, CTX_K_VEC)
+    asm.mov(2, 23)
+    asm.bl("_neon_copy_f64")
+    asm.b("_kf_i_next")
+
+    asm.label("_kf_obs_missing")
+    asm.cbz(25, "_kf_i_next")
+    asm.eor_v16b(9, 9, 9)
+
+    asm.label("_kf_obs_zero_F")
+    asm.cbz(25, "_kf_i_next")
+    asm.mul(5, 20, 22)
+    asm.add(5, 5, 24)
+    asm.eor_v16b(0, 0, 0)
+    asm.ldr(6, 19, CTX_V_OUT)
+    asm.str_d_reg_lsl3(9, 6, 5)
+    asm.ldr(6, 19, CTX_F_OUT)
+    asm.str_d_reg_lsl3(0, 6, 5)
+    asm.ldr(6, 19, CTX_FINV_HIST)
+    asm.str_d_reg_lsl3(0, 6, 5)
+    asm.ldr(0, 19, CTX_K_HIST)
+    asm.mul(7, 5, 23)
+    asm.add(0, 0, 7, 3)
+    asm.mov(1, 23)
+    asm.bl("_neon_zero_f64")
+
+    asm.label("_kf_i_next")
+    asm.add(28, 28, 23, 3)
+    asm.add_imm(24, 24, 1)
+    asm.b("_kf_i_loop")
+    asm.label("_kf_i_done")
+
+    asm.cbz(25, "_kf_no_save_filt")
+    asm.ldr(0, 19, CTX_A_FILT_OUT)
+    asm.mul(3, 20, 23)
+    asm.add(0, 0, 3, 3)
+    asm.ldr(1, 19, CTX_A_PTR)
+    asm.mov(2, 23)
+    asm.bl("_neon_copy_f64")
+    asm.label("_kf_no_save_filt")
+
+    asm.add_imm(5, 20, 1)
+    asm.cmp(5, 21)
+    asm.b_cond("hs", "_kf_t_next")
+
+    # ==================== State Prediction: a = T_mat * a + c ====================
+    asm.ldr(8, 19, CTX_TMAT_PTR)
+    asm.ldr(9, 19, CTX_C_PTR)
+    asm.ldr(10, 19, CTX_A_TMP)
+    asm.ldr(11, 19, CTX_A_PTR)
+    asm.lsl_imm(12, 23, 3)
+    asm.mov(27, 23)
+    asm.label("_kf_ap_loop")
+    _emit_inline_dot(asm, 8, 11, 23, 0, "ap")
+    asm.ldr_d_post(1, 9, 8)
+    asm.fadd_d(0, 0, 1)
+    asm.str_d_post(0, 10, 8)
+    asm.add(8, 8, 12)
+    asm.subs_imm(27, 27, 1)
+    asm.b_cond("ne", "_kf_ap_loop")
+
+    asm.ldr(0, 19, CTX_A_PTR)
+    asm.ldr(1, 19, CTX_A_TMP)
+    asm.mov(2, 23)
+    asm.bl("_neon_copy_f64")
+
+    # ==================== Covariance Step 1: 2-row x 4-col Register-Blocked W = T * P ====================
+    asm.ldr(8, 19, CTX_TMAT_PTR)   # x8 = &T[r, 0]
+    asm.ldr(9, 19, CTX_W_MAT)      # x9 = &W[r, 0]
+    asm.ldr(10, 19, CTX_P_PTR)     # x10 = P base
+    asm.lsl_imm(12, 23, 3)         # x12 = m_bytes
+    asm.mov(27, 23)                # rows remaining
+
+    # 2-row loop: rows r and r+1 share every load of P[k, c..c+3]!
+    asm.label("_kf_w2_r")
+    asm.cmp_imm(27, 2)
+    asm.b_cond("lo", "_kf_w1_r")
+    asm.add(15, 8, 12)             # x15 = &T[r+1, 0]
+    asm.mov(6, 9)                  # x6 = &W[r, c]
+    asm.add(7, 9, 12)              # x7 = &W[r+1, c]
+    asm.mov(13, 10)                # x13 = &P[0, c]
+    asm.mov(14, 23)                # x14 = cols remaining
+
+    # 2x4 micro-tile (4 independent NEON Q accumulators: V0, V3, V16, V17)
+    asm.label("_kf_w2_c4")
+    asm.cmp_imm(14, 4)
+    asm.b_cond("lo", "_kf_w2_c2")
+    asm.eor_v16b(0, 0, 0)
+    asm.eor_v16b(3, 3, 3)
+    asm.eor_v16b(16, 16, 16)
+    asm.eor_v16b(17, 17, 17)
+    asm.mov(0, 8)                  # &T[r, k]
+    asm.mov(3, 15)                 # &T[r+1, k]
+    asm.mov(1, 13)                 # &P[k, c]
+    asm.mov(2, 23)                 # k countdown
+    asm.label("_kf_w2_c4k")
+    asm.ldr_d_post(1, 0, 8)        # T[r, k]
+    asm.ldr_d_post(5, 3, 8)        # T[r+1, k]
+    asm.dup_2d_elem0(1, 1)
+    asm.dup_2d_elem0(5, 5)
+    asm.ldp_q(2, 4, 1, 0)          # shared P[k, c..c+3]
+    asm.fmla_2d(0, 1, 2)
+    asm.fmla_2d(3, 1, 4)
+    asm.fmla_2d(16, 5, 2)
+    asm.fmla_2d(17, 5, 4)
+    asm.add(1, 1, 12)
+    asm.subs_imm(2, 2, 1)
+    asm.b_cond("ne", "_kf_w2_c4k")
+    asm.stp_q_post(0, 3, 6, 32)
+    asm.stp_q_post(16, 17, 7, 32)
+    asm.add_imm(13, 13, 32)
+    asm.sub_imm(14, 14, 4)
+    asm.b("_kf_w2_c4")
+
+    # 2x2 micro-tile
+    asm.label("_kf_w2_c2")
+    asm.cmp_imm(14, 2)
+    asm.b_cond("lo", "_kf_w2_c1")
+    asm.eor_v16b(0, 0, 0)
+    asm.eor_v16b(16, 16, 16)
+    asm.mov(0, 8)
+    asm.mov(3, 15)
+    asm.mov(1, 13)
+    asm.mov(2, 23)
+    asm.label("_kf_w2_c2k")
+    asm.ldr_d_post(1, 0, 8)
+    asm.ldr_d_post(5, 3, 8)
+    asm.dup_2d_elem0(1, 1)
+    asm.dup_2d_elem0(5, 5)
+    asm.ldr_q(2, 1, 0)
+    asm.fmla_2d(0, 1, 2)
+    asm.fmla_2d(16, 5, 2)
+    asm.add(1, 1, 12)
+    asm.subs_imm(2, 2, 1)
+    asm.b_cond("ne", "_kf_w2_c2k")
+    asm.str_q_post(0, 6, 16)
+    asm.str_q_post(16, 7, 16)
+    asm.add_imm(13, 13, 16)
+    asm.sub_imm(14, 14, 2)
+
+    # 2x1 scalar tail
+    asm.label("_kf_w2_c1")
+    asm.cbz(14, "_kf_w2_next")
+    asm.eor_v16b(0, 0, 0)
+    asm.eor_v16b(16, 16, 16)
+    asm.mov(0, 8)
+    asm.mov(3, 15)
+    asm.mov(1, 13)
+    asm.mov(2, 23)
+    asm.label("_kf_w2_c1k")
+    asm.ldr_d_post(1, 0, 8)
+    asm.ldr_d_post(5, 3, 8)
+    asm.ldr_d(2, 1, 0)
+    asm.fmadd_d(0, 1, 2, 0)
+    asm.fmadd_d(16, 5, 2, 16)
+    asm.add(1, 1, 12)
+    asm.subs_imm(2, 2, 1)
+    asm.b_cond("ne", "_kf_w2_c1k")
+    asm.str_d(0, 6, 0)
+    asm.str_d(16, 7, 0)
+
+    asm.label("_kf_w2_next")
+    asm.add(8, 8, 12, 1)           # T_row += 2 * m_bytes
+    asm.add(9, 9, 12, 1)           # W_row += 2 * m_bytes
+    asm.sub_imm(27, 27, 2)
+    asm.b("_kf_w2_r")
+
+    # Single remaining row if m is odd
+    asm.label("_kf_w1_r")
+    asm.cbz(27, "_kf_w_done")
+    asm.mov(13, 10)
+    asm.mov(14, 23)
+    asm.label("_kf_w1_c2")
+    asm.cmp_imm(14, 2)
+    asm.b_cond("lo", "_kf_w1_c1")
+    asm.eor_v16b(0, 0, 0)
+    asm.mov(0, 8)
+    asm.mov(1, 13)
+    asm.mov(2, 23)
+    asm.label("_kf_w1_c2k")
+    asm.ldr_d_post(1, 0, 8)
+    asm.dup_2d_elem0(1, 1)
+    asm.ldr_q(2, 1, 0)
+    asm.fmla_2d(0, 1, 2)
+    asm.add(1, 1, 12)
+    asm.subs_imm(2, 2, 1)
+    asm.b_cond("ne", "_kf_w1_c2k")
+    asm.str_q_post(0, 9, 16)
+    asm.add_imm(13, 13, 16)
+    asm.sub_imm(14, 14, 2)
+    asm.b("_kf_w1_c2")
+    asm.label("_kf_w1_c1")
+    asm.cbz(14, "_kf_w_done")
+    asm.eor_v16b(0, 0, 0)
+    asm.mov(0, 8)
+    asm.mov(1, 13)
+    asm.mov(2, 23)
+    asm.label("_kf_w1_c1k")
+    asm.ldr_d_post(1, 0, 8)
+    asm.ldr_d(2, 1, 0)
+    asm.fmadd_d(0, 1, 2, 0)
+    asm.add(1, 1, 12)
+    asm.subs_imm(2, 2, 1)
+    asm.b_cond("ne", "_kf_w1_c1k")
+    asm.str_d(0, 9, 0)
+    asm.label("_kf_w_done")
+
+    # ==================== Covariance Step 2: Dual-j Shared-W Symmetric P_next = W * T^T + Q* ====================
+    asm.ldr(8, 19, CTX_W_MAT)
+    asm.ldr(9, 19, CTX_TMAT_PTR)
+    asm.ldr(10, 19, CTX_QSTAR_PTR)
+    asm.ldr(11, 19, CTX_P_PTR)
+    asm.lsl_imm(12, 23, 3)
+    asm.movz(27, 0)
+
+    asm.label("_kf_pt_r")
+    asm.cmp(27, 23)
+    asm.b_cond("hs", "_kf_pt_done")
+
+    asm.mov(28, 27)
+    asm.mov(13, 9)
+    asm.mul(14, 27, 23)
+    asm.add(15, 11, 14, 3)
+
+    asm.label("_kf_pt_j2")
+    asm.add_imm(3, 28, 1)
+    asm.cmp(3, 23)
+    asm.b_cond("hs", "_kf_pt_j1")
+
+    asm.mov(0, 8)
+    asm.mov(1, 13)
+    asm.add(2, 13, 12)
+    asm.mov(4, 23)
+    asm.eor_v16b(0, 0, 0)
+    asm.eor_v16b(3, 3, 3)
+
+    asm.label("_kf_pt_j2k4")
+    asm.cmp_imm(4, 4)
+    asm.b_cond("lo", "_kf_pt_j2k2")
+    asm.ldp_q_post(1, 5, 0, 32)
+    asm.ldp_q_post(2, 6, 1, 32)
+    asm.ldp_q_post(4, 7, 2, 32)
+    asm.fmla_2d(0, 1, 2)
+    asm.fmla_2d(3, 1, 4)
+    asm.fmla_2d(0, 5, 6)
+    asm.fmla_2d(3, 5, 7)
+    asm.sub_imm(4, 4, 4)
+    asm.b("_kf_pt_j2k4")
+
+    asm.label("_kf_pt_j2k2")
+    asm.cmp_imm(4, 2)
+    asm.b_cond("lo", "_kf_pt_j2k1")
+    asm.ldr_q_post(1, 0, 16)
+    asm.ldr_q_post(2, 1, 16)
+    asm.ldr_q_post(4, 2, 16)
+    asm.fmla_2d(0, 1, 2)
+    asm.fmla_2d(3, 1, 4)
+    asm.sub_imm(4, 4, 2)
+
+    asm.label("_kf_pt_j2k1")
+    asm.faddp_d(0, 0)
+    asm.faddp_d(3, 3)
+    asm.cbz(4, "_kf_pt_j2st")
+    asm.ldr_d(1, 0, 0)
+    asm.ldr_d(2, 1, 0)
+    asm.ldr_d(4, 2, 0)
+    asm.fmadd_d(0, 1, 2, 0)
+    asm.fmadd_d(3, 1, 4, 3)
+
+    asm.label("_kf_pt_j2st")
+    asm.ldr_d_reg_lsl3(5, 10, 28)
+    asm.add_imm(6, 28, 1)
+    asm.ldr_d_reg_lsl3(6, 10, 6)
+    asm.fadd_d(0, 0, 5)
+    asm.fadd_d(3, 3, 6)
+
+    asm.str_d_reg_lsl3(0, 15, 28)
+    asm.str_d_reg_lsl3(3, 15, 6)
+    asm.mul(7, 28, 23)
+    asm.add(7, 7, 27)
+    asm.str_d_reg_lsl3(0, 11, 7)
+    asm.add(7, 7, 23)
+    asm.str_d_reg_lsl3(3, 11, 7)
+
+    asm.add(13, 13, 12, 1)
+    asm.add_imm(28, 28, 2)
+    asm.b("_kf_pt_j2")
+
+    asm.label("_kf_pt_j1")
+    asm.cmp(28, 23)
+    asm.b_cond("hs", "_kf_pt_r_next")
+    _emit_inline_dot(asm, 8, 13, 23, 0, "pt1")
+    asm.ldr_d_reg_lsl3(5, 10, 28)
+    asm.fadd_d(0, 0, 5)
+    asm.str_d_reg_lsl3(0, 15, 28)
+    asm.mul(7, 28, 23)
+    asm.add(7, 7, 27)
+    asm.str_d_reg_lsl3(0, 11, 7)
+
+    asm.label("_kf_pt_r_next")
+    asm.add(8, 8, 12)
+    asm.add(9, 9, 12)
+    asm.add(10, 10, 12)
+    asm.add_imm(27, 27, 1)
+    asm.b("_kf_pt_r")
+    asm.label("_kf_pt_done")
+
+    asm.label("_kf_t_next")
+    asm.add_imm(20, 20, 1)
+    asm.b("_kf_t_loop")
+
+    asm.label("_kf_t_done")
+    asm.str(26, 19, CTX_N_OBS)
+    asm.fmov_d(0, 8)
+
+    asm.ldp_d(8, 9, SP, 0)
+    asm.ldp_d(10, 11, SP, 16)
+    asm.ldp_d(12, 13, SP, 32)
+    asm.add_imm(SP, SP, 48)
+    asm.ldp_post(28, 19, SP, 16)
+    asm.ldp_post(26, 27, SP, 16)
+    asm.ldp_post(24, 25, SP, 16)
+    asm.ldp_post(22, 23, SP, 16)
+    asm.ldp_post(20, 21, SP, 16)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+
+def emit_kalman_smoother_subroutine(asm: Arm64Asm) -> None:
+    """Durbin & Koopman (2012) Sec 6.4.2 exact univariate state smoother in raw ARM64 NEON."""
+    asm.label("_kalman_smoother")
+    asm.stp_pre(FP, LR, SP, -16)
+    asm.stp_pre(20, 21, SP, -16)
+    asm.stp_pre(22, 23, SP, -16)
+    asm.stp_pre(24, 25, SP, -16)
+    asm.stp_pre(26, 27, SP, -16)
+
+    asm.ldr(21, 19, CTX_T)
+    asm.ldr(22, 19, CTX_P)
+    asm.ldr(23, 19, CTX_M)
+
+    asm.ldr(0, 19, CTX_R_VEC)
+    asm.mov(1, 23)
+    asm.bl("_neon_zero_f64")
+
+    asm.movz(25, 0)
+    asm.label("_ks_t_loop")
+    asm.cmp(25, 21)
+    asm.b_cond("hs", "_ks_t_done")
+
+    asm.sub(20, 21, 25)
+    asm.sub_imm(20, 20, 1)
+
+    asm.cbz(25, "_ks_skip_trans")
+    asm.ldr(0, 19, CTX_R_TMP)
+    asm.mov(1, 23)
+    asm.bl("_neon_zero_f64")
+
+    asm.movz(27, 0)
+    asm.label("_ks_tr_loop")
+    asm.cmp(27, 23)
+    asm.b_cond("hs", "_ks_tr_done")
+    asm.ldr(6, 19, CTX_R_VEC)
+    asm.ldr_d_reg_lsl3(0, 6, 27)
+    asm.ldr(0, 19, CTX_R_TMP)
+    asm.ldr(1, 19, CTX_TMAT_PTR)
+    asm.mul(7, 27, 23)
+    asm.add(1, 1, 7, 3)
+    asm.mov(2, 23)
+    asm.bl("_neon_axpy")
+    asm.add_imm(27, 27, 1)
+    asm.b("_ks_tr_loop")
+    asm.label("_ks_tr_done")
+
+    asm.ldr(0, 19, CTX_R_VEC)
+    asm.ldr(1, 19, CTX_R_TMP)
+    asm.mov(2, 23)
+    asm.bl("_neon_copy_f64")
+    asm.label("_ks_skip_trans")
+
+    asm.movz(26, 0)
+    asm.label("_ks_i_loop")
+    asm.cmp(26, 22)
+    asm.b_cond("hs", "_ks_i_done")
+    asm.sub(24, 22, 26)
+    asm.sub_imm(24, 24, 1)
+
+    asm.mul(5, 20, 22)
+    asm.add(5, 5, 24)
+    asm.ldr(6, 19, CTX_FINV_HIST)
+    asm.ldr_d_reg_lsl3(1, 6, 5)
+    asm.fcmp_d_zero(1)
+    asm.b_cond("eq", "_ks_i_next")
+
+    asm.ldr(0, 19, CTX_K_HIST)
+    asm.mul(7, 5, 23)
+    asm.add(0, 0, 7, 3)
+    asm.ldr(1, 19, CTX_R_VEC)
+    asm.mov(2, 23)
+    asm.bl("_neon_dot")
+
+    asm.mul(5, 20, 22)
+    asm.add(5, 5, 24)
+    asm.ldr(6, 19, CTX_V_OUT)
+    asm.ldr_d_reg_lsl3(2, 6, 5)
+    asm.ldr(6, 19, CTX_FINV_HIST)
+    asm.ldr_d_reg_lsl3(1, 6, 5)
+    asm.fmul_d(2, 2, 1)
+    asm.fsub_d(0, 2, 0)
+
+    asm.ldr(0, 19, CTX_R_VEC)
+    asm.ldr(1, 19, CTX_Z_PTR)
+    asm.mul(7, 24, 23)
+    asm.add(1, 1, 7, 3)
+    asm.mov(2, 23)
+    asm.bl("_neon_axpy")
+
+    asm.label("_ks_i_next")
+    asm.add_imm(26, 26, 1)
+    asm.b("_ks_i_loop")
+    asm.label("_ks_i_done")
+
+    asm.ldr(8, 19, CTX_P_PRED_HIST)
+    asm.ldr(4, 19, CTX_MM)
+    asm.mul(6, 20, 4)
+    asm.add(8, 8, 6, 3)
+    asm.ldr(9, 19, CTX_A_PRED_HIST)
+    asm.mul(7, 20, 23)
+    asm.add(9, 9, 7, 3)
+    asm.ldr(10, 19, CTX_A_SM_OUT)
+    asm.add(10, 10, 7, 3)
+    asm.ldr(11, 19, CTX_R_VEC)
+    asm.lsl_imm(12, 23, 3)
+    asm.mov(27, 23)
+
+    asm.label("_ks_sm_loop")
+    _emit_inline_dot(asm, 8, 11, 23, 0, "ksm")
+    asm.ldr_d_post(1, 9, 8)
+    asm.fadd_d(0, 0, 1)
+    asm.str_d_post(0, 10, 8)
+    asm.add(8, 8, 12)
+    asm.subs_imm(27, 27, 1)
+    asm.b_cond("ne", "_ks_sm_loop")
+
+    asm.add_imm(25, 25, 1)
+    asm.b("_ks_t_loop")
+
+    asm.label("_ks_t_done")
+    asm.ldp_post(26, 27, SP, 16)
+    asm.ldp_post(24, 25, SP, 16)
+    asm.ldp_post(22, 23, SP, 16)
+    asm.ldp_post(20, 21, SP, 16)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+
+def emit_ticks_to_ns_subroutine(asm: Arm64Asm) -> None:
+    """Convert tick delta X0 to exact nanoseconds using X1 = cntfrq (overflow-safe)."""
+    asm.label("_ticks_to_ns")
+    asm.mov_imm64(2, 1_000_000_000)
+    asm.cmp(1, 2)
+    asm.b_cond("eq", "_t2ns_done")
+    asm.udiv(3, 0, 1)
+    asm.msub(4, 3, 1, 0)
+    asm.mul(5, 3, 2)
+    asm.mul(6, 4, 2)
+    asm.udiv(6, 6, 1)
+    asm.add(0, 5, 6)
+    asm.label("_t2ns_done")
+    asm.ret()
+
+
+def build_kalman_binary(out_path: pathlib.Path | None = None) -> dict:
+    asm = Arm64Asm()
+    target = out_path or (ROOT / "dist" / "kalman_arm64")
+
+    asm.label("_start")
+    asm.stp_pre(FP, LR, SP, -16)
+
+    asm.cmp_imm(0, 3)
+    asm.b_cond("ge", "_args_ok")
+    emit_write_literal(asm, "_s_usage", b"Usage: kalman_arm64 <input.bin> <output.bin>\n")
+    emit_exit(asm, 1)
+
+    asm.label("_args_ok")
+    asm.ldr(20, 1, 8)
+    asm.ldr(21, 1, 16)
+
+    asm.mov(0, 20)
+    asm.movz(1, 64)
+    asm.bl("_open_mmap_ro")
+    asm.mov(22, 0)
+    asm.mov(23, 1)
+
+    asm.ldr(2, 22, 0)
+    asm.mov_imm64(3, KALMAN_MAGIC)
+    asm.cmp(2, 3)
+    asm.b_cond("eq", "_magic_ok")
+    emit_exit(asm, 2)
+    asm.label("_magic_ok")
+
+    asm.ldr(24, 22, 8)
+    asm.ldr(25, 22, 16)
+    asm.ldr(26, 22, 24)
+    asm.ldr(27, 22, 32)
+    asm.ldr(28, 22, 40)
+
+    asm.cbz(24, "_bad_hdr")
+    asm.cbz(25, "_bad_hdr")
+    asm.cbz(26, "_bad_hdr")
+    asm.cbz(28, "_bad_hdr")
+    asm.b("_hdr_dims_ok")
+    asm.label("_bad_hdr")
+    emit_exit(asm, 2)
+
+    asm.label("_hdr_dims_ok")
+    asm.mul(4, 26, 26)
+    asm.mul(5, 25, 26)
+    asm.add(5, 5, 25, 1)
+    asm.add(5, 5, 26, 1)
+    asm.add(5, 5, 4)
+    asm.add(5, 5, 4, 1)
+    asm.lsl_imm(5, 5, 3)
+
+    asm.mul(6, 24, 25)
+    asm.lsl_imm(6, 6, 3)
+    asm.mul(7, 28, 5)
+    asm.add(8, 6, 7)
+    asm.add_imm(8, 8, 64)
+    asm.cmp(23, 8)
+    asm.b_cond("hs", "_size_valid")
+    emit_exit(asm, 2)
+    asm.label("_size_valid")
+
+    asm.mov_imm64(9, CTX_SIZE)
+    asm.lsl_imm(10, 26, 3)
+    _align16_reg(asm, 10)
+    asm.lsl_imm(11, 4, 3)
+    _align16_reg(asm, 11)
+
+    asm.add(9, 9, 10, 2)
+    asm.add(9, 9, 11, 1)
+
+    asm.cbnz(27, "_arena_mode1")
+    asm.mul(12, 24, 26)
+    asm.mul(13, 24, 25)
+    asm.add(14, 12, 13)
+    asm.lsl_imm(14, 14, 4)
+    asm.add_imm(14, 14, 48)
+    asm.mov(15, 14)
+    _align16_reg(asm, 15)
+    asm.add(9, 9, 15)
+
+    asm.lsl_imm(15, 12, 3)
+    _align16_reg(asm, 15)
+    asm.add(9, 9, 15)
+
+    asm.mul(15, 24, 4)
+    asm.lsl_imm(15, 15, 3)
+    _align16_reg(asm, 15)
+    asm.add(9, 9, 15)
+
+    asm.lsl_imm(15, 13, 3)
+    _align16_reg(asm, 15)
+    asm.add(9, 9, 15)
+
+    asm.mul(15, 13, 26)
+    asm.lsl_imm(15, 15, 3)
+    _align16_reg(asm, 15)
+    asm.add(9, 9, 15)
+
+    asm.add(9, 9, 10, 1)
+    asm.b("_arena_alloc")
+
+    asm.label("_arena_mode1")
+    asm.lsl_imm(14, 28, 3)
+    asm.add_imm(14, 14, 32)
+    asm.mov(15, 14)
+    _align16_reg(asm, 15)
+    asm.add(9, 9, 15)
+
+    asm.label("_arena_alloc")
+    asm.stp_pre(5, 14, SP, -16)
+    asm.stp_pre(10, 11, SP, -16)
+    emit_mmap_anon(asm, 9, 19)
+    asm.ldp_post(10, 11, SP, 16)
+    asm.ldp_post(5, 14, SP, 16)
+
+    asm.mul(4, 26, 26)
+    asm.str(24, 19, CTX_T)
+    asm.str(25, 19, CTX_P)
+    asm.str(26, 19, CTX_M)
+    asm.str(4, 19, CTX_MM)
+    asm.str(27, 19, CTX_MODE)
+    asm.str(28, 19, CTX_NEVALS)
+    asm.str(5, 19, CTX_PARAM_BYTES)
+    asm.str(21, 19, CTX_OUT_PATH)
+    asm.str(14, 19, CTX_OUT_BYTES)
+
+    asm.add_imm(6, 22, 64)
+    asm.str(6, 19, CTX_Y_PTR)
+    asm.mul(7, 24, 25)
+    asm.add(7, 6, 7, 3)
+    asm.str(7, 19, CTX_PARAMS_BASE)
+
+    asm.mrs_cntfrq_el0(6)
+    asm.str(6, 19, CTX_CNTFRQ)
+
+    asm.add_imm(8, 19, CTX_SIZE)
+    asm.str(8, 19, CTX_A_PTR)
+    asm.add(8, 8, 10)
+    asm.str(8, 19, CTX_G_PTR)
+    asm.add(8, 8, 10)
+    asm.str(8, 19, CTX_K_VEC)
+    asm.add(8, 8, 10)
+    asm.str(8, 19, CTX_A_TMP)
+    asm.add(8, 8, 10)
+    asm.str(8, 19, CTX_P_PTR)
+    asm.add(8, 8, 11)
+    asm.str(8, 19, CTX_W_MAT)
+    asm.add(8, 8, 11)
+
+    asm.str(8, 19, CTX_OUT_BUF)
+    asm.mov(15, 14)
+    _align16_reg(asm, 15)
+    asm.add(8, 8, 15)
+
+    asm.cbnz(27, "_run_mode1")
+
+    asm.mul(12, 24, 26)
+    asm.mul(13, 24, 25)
+
+    asm.ldr(6, 19, CTX_OUT_BUF)
+    asm.add_imm(6, 6, 48)
+    asm.str(6, 19, CTX_A_FILT_OUT)
+    asm.add(6, 6, 12, 3)
+    asm.str(6, 19, CTX_A_SM_OUT)
+    asm.add(6, 6, 12, 3)
+    asm.str(6, 19, CTX_V_OUT)
+    asm.add(6, 6, 13, 3)
+    asm.str(6, 19, CTX_F_OUT)
+
+    asm.str(8, 19, CTX_A_PRED_HIST)
+    asm.lsl_imm(15, 12, 3)
+    _align16_reg(asm, 15)
+    asm.add(8, 8, 15)
+
+    asm.str(8, 19, CTX_P_PRED_HIST)
+    asm.mul(15, 24, 4)
+    asm.lsl_imm(15, 15, 3)
+    _align16_reg(asm, 15)
+    asm.add(8, 8, 15)
+
+    asm.str(8, 19, CTX_FINV_HIST)
+    asm.lsl_imm(15, 13, 3)
+    _align16_reg(asm, 15)
+    asm.add(8, 8, 15)
+
+    asm.str(8, 19, CTX_K_HIST)
+    asm.mul(15, 13, 26)
+    asm.lsl_imm(15, 15, 3)
+    _align16_reg(asm, 15)
+    asm.add(8, 8, 15)
+
+    asm.str(8, 19, CTX_R_VEC)
+    asm.add(8, 8, 10)
+    asm.str(8, 19, CTX_R_TMP)
+
+    asm.ldr(0, 19, CTX_PARAMS_BASE)
+    asm.bl("_bind_params")
+
+    asm.mrs_cntvct_el0(20)
+    asm.movz(0, 1)
+    asm.bl("_kalman_filter")
+    asm.fmov_d(8, 0)
+    asm.bl("_kalman_smoother")
+    asm.mrs_cntvct_el0(21)
+
+    asm.sub(0, 21, 20)
+    asm.ldr(1, 19, CTX_CNTFRQ)
+    asm.bl("_ticks_to_ns")
+    asm.str(0, 19, CTX_COMPUTE_NS)
+
+    asm.ldr(6, 19, CTX_OUT_BUF)
+    asm.str_d(8, 6, 0)
+    asm.ldr(7, 19, CTX_N_OBS)
+    asm.str(7, 6, 8)
+    asm.ldr(7, 19, CTX_T)
+    asm.str(7, 6, 16)
+    asm.ldr(7, 19, CTX_P)
+    asm.str(7, 6, 24)
+    asm.ldr(7, 19, CTX_M)
+    asm.str(7, 6, 32)
+    asm.ldr(7, 19, CTX_COMPUTE_NS)
+    asm.str(7, 6, 40)
+
+    asm.ldr(0, 19, CTX_OUT_PATH)
+    asm.ldr(1, 19, CTX_OUT_BUF)
+    asm.ldr(2, 19, CTX_OUT_BYTES)
+    asm.bl("_write_file")
+
+    emit_write_literal(asm, "_s_ll", b"loglik=")
+    asm.fmov_d(0, 8)
+    asm.bl("_print_f64")
+    emit_print_newline(asm, "_nl1")
+
+    emit_write_literal(asm, "_s_nobs", b"n_obs=")
+    asm.ldr(0, 19, CTX_N_OBS)
+    asm.bl("_print_u64")
+    emit_print_newline(asm, "_nl2")
+
+    emit_write_literal(asm, "_s_ns", b"compute_ns=")
+    asm.ldr(0, 19, CTX_COMPUTE_NS)
+    asm.bl("_print_u64")
+    emit_print_newline(asm, "_nl3")
+
+    emit_exit(asm, 0)
+
+    asm.label("_run_mode1")
+    asm.mrs_cntvct_el0(20)
+
+    asm.movz(21, 0)
+    asm.ldr(22, 19, CTX_NEVALS)
+    asm.ldr(23, 19, CTX_PARAM_BYTES)
+    asm.ldr(24, 19, CTX_PARAMS_BASE)
+    asm.ldr(25, 19, CTX_OUT_BUF)
+    asm.add_imm(25, 25, 32)
+
+    asm.label("_m1_loop")
+    asm.cmp(21, 22)
+    asm.b_cond("hs", "_m1_done")
+
+    asm.mul(0, 21, 23)
+    asm.add(0, 24, 0)
+    asm.bl("_bind_params")
+
+    asm.movz(0, 0)
+    asm.bl("_kalman_filter")
+    asm.str_d_reg_lsl3(0, 25, 21)
+
+    asm.add_imm(21, 21, 1)
+    asm.b("_m1_loop")
+
+    asm.label("_m1_done")
+    asm.mrs_cntvct_el0(26)
+    asm.sub(0, 26, 20)
+    asm.ldr(1, 19, CTX_CNTFRQ)
+    asm.bl("_ticks_to_ns")
+    asm.str(0, 19, CTX_COMPUTE_NS)
+
+    asm.ldr(6, 19, CTX_OUT_BUF)
+    asm.ldr(7, 19, CTX_NEVALS)
+    asm.str(7, 6, 0)
+    asm.ldr(7, 19, CTX_T)
+    asm.str(7, 6, 8)
+    asm.ldr(7, 19, CTX_P)
+    asm.str(7, 6, 16)
+    asm.ldr(7, 19, CTX_COMPUTE_NS)
+    asm.str(7, 6, 24)
+
+    asm.ldr(0, 19, CTX_OUT_PATH)
+    asm.ldr(1, 19, CTX_OUT_BUF)
+    asm.ldr(2, 19, CTX_OUT_BYTES)
+    asm.bl("_write_file")
+
+    emit_write_literal(asm, "_s_ev", b"evals=")
+    asm.ldr(0, 19, CTX_NEVALS)
+    asm.bl("_print_u64")
+    emit_print_newline(asm, "_nl4")
+
+    emit_write_literal(asm, "_s_ll0", b"loglik0=")
+    asm.ldr_d(0, 25, 0)
+    asm.bl("_print_f64")
+    emit_print_newline(asm, "_nl5")
+
+    emit_write_literal(asm, "_s_ns1", b"compute_ns=")
+    asm.ldr(0, 19, CTX_COMPUTE_NS)
+    asm.bl("_print_u64")
+    emit_print_newline(asm, "_nl6")
+
+    emit_exit(asm, 0)
+
+    emit_open_lseek_mmap_ro_subroutine(asm)
+    emit_write_file_subroutine(asm)
+    emit_print_f64_subroutine(asm)
+    emit_print_u64_subroutine(asm)
+    emit_log_f64_subroutine(asm)
+    emit_neon_kernels(asm)
+    emit_bind_params_subroutine(asm)
+    emit_kalman_filter_subroutine(asm)
+    emit_kalman_smoother_subroutine(asm)
+    emit_ticks_to_ns_subroutine(asm)
+
+    machine_bytes, code_len = asm.assemble()
+    return emit_macho_arm64(machine_bytes, code_len, target, identifier="kalman_arm64")
+
+
+if __name__ == "__main__":
+    info = build_kalman_binary()
+    print(
+        f"Built {info['binary']} | total={info['total_bytes']} B | "
+        f"code={info['code_bytes']} B ({info['instruction_count']} insns) | "
+        f"rodata={info['rodata_bytes']} B | sha256={info['sha256'][:16]}..."
+    )

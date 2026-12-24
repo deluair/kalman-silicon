@@ -1,0 +1,107 @@
+{
+  "hardware": "Apple M5",
+  "binary_bytes": 16633,
+  "parity": {
+    "dfm_balanced_vs_statsmodels": {
+      "T": 717,
+      "p": 4,
+      "m": 6,
+      "loglik_arm64": -3423.7090260664568,
+      "loglik_statsmodels": -3423.70902606646,
+      "loglik_abs_err": 3.183231456205249e-12,
+      "loglik_vs_c_abs_err": 0.0,
+      "a_filt_max_abs_err": 2.220446049250313e-16,
+      "a_smooth_max_abs_err": 8.881784197001252e-16,
+      "a_smooth_vs_c_max_abs_err": 7.105427357601002e-15
+    },
+    "dfm_balanced_vs_stata195": {
+      "stata_version": "StataNow 19.5 SE (macOS Apple Silicon)",
+      "loglik_arm64": -3423.7090208619975,
+      "loglik_stata": -3423.709020861995,
+      "loglik_abs_err": 2.2737367544323206e-12,
+      "a_filt_max_abs_err": 1.0658141036401503e-14,
+      "a_smooth_max_abs_err": 3.552713678800501e-15
+    },
+    "dfm_ragged_nowcast_vs_statsmodels": {
+      "T": 718,
+      "n_missing": 1,
+      "loglik_abs_err": 3.637978807091713e-12,
+      "a_filt_max_abs_err": 2.220446049250313e-16,
+      "a_smooth_max_abs_err": 8.881784197001252e-16,
+      "nov2026_filtered_factor": -0.30031340790148137,
+      "nov2026_smoothed_factor": -0.30031340790148137
+    },
+    "dfm_missing_stress_vs_statsmodels": {
+      "T": 718,
+      "n_missing": 9,
+      "loglik_abs_err": 4.092726157978177e-12,
+      "a_filt_max_abs_err": 2.220446049250313e-16,
+      "a_smooth_max_abs_err": 8.881784197001252e-16
+    },
+    "gdpc1_llt_vs_statsmodels": {
+      "T": 319,
+      "p": 1,
+      "m": 2,
+      "loglik_abs_err": 3.154809746774845e-11,
+      "a_filt_max_abs_err": 2.3700152951278142e-11,
+      "a_smooth_max_abs_err": 3.8498426668809316e-11
+    },
+    "cpiaucsl_ll_vs_statsmodels": {
+      "T": 958,
+      "p": 1,
+      "m": 1,
+      "loglik_abs_err": 1.0231815394945443e-12,
+      "a_filt_max_abs_err": 5.684341886080802e-14,
+      "a_smooth_max_abs_err": 1.4591705621569417e-10
+    },
+    "dsge12_vs_statsmodels_and_c": {
+      "T": 300,
+      "p": 6,
+      "m": 12,
+      "loglik0_vs_statsmodels_abs_err": 9.094947017729282e-13,
+      "sweep500_vs_c_max_abs_err": 2.7284841053187847e-12
+    },
+    "dfm_sweep2000_vs_c_max_abs_err": 1.8189894035458565e-12
+  },
+  "benchmarks": {
+    "mode0_dfm_single": {
+      "arm64_compute_us": 507.0,
+      "arm64_wall_ms": 7.700541988015175,
+      "c_compute_us": 598.626,
+      "c_wall_ms": 7.266084023285657,
+      "statsmodels_us": 42144.50001018122,
+      "speedup_vs_c_compute": 1.180721893491124,
+      "speedup_vs_statsmodels_compute": 83.12524656840478
+    },
+    "mode1_dfm_2000evals": {
+      "n_evals": 2000,
+      "arm64_compute_ms": 682.74575,
+      "arm64_wall_ms": 691.4752500015311,
+      "arm64_evals_per_sec": 2929.348150464503,
+      "c_compute_ms": 866.138111,
+      "c_wall_ms": 875.1141249958891,
+      "c_evals_per_sec": 2309.1005632934216,
+      "statsmodels_ms": 1997.3858300363645,
+      "statsmodels_evals_per_sec": 1001.3087956890071,
+      "speedup_vs_c_compute": 1.268610036752334,
+      "speedup_vs_c_wall": 1.2655754851586538,
+      "speedup_vs_statsmodels_compute": 2.9255192434905153,
+      "speedup_vs_statsmodels_wall": 2.888586149731233
+    },
+    "mode1_dsge12_500evals": {
+      "n_evals": 500,
+      "arm64_compute_ms": 285.780291,
+      "arm64_wall_ms": 292.69508298602886,
+      "arm64_evals_per_sec": 1749.5958110001368,
+      "c_compute_ms": 365.335737,
+      "c_wall_ms": 374.1239160008263,
+      "c_evals_per_sec": 1368.6041341200628,
+      "statsmodels_ms": 660.0249999610242,
+      "statsmodels_evals_per_sec": 757.5470626559994,
+      "speedup_vs_c_compute": 1.2783797501276952,
+      "speedup_vs_c_wall": 1.278203624687075,
+      "speedup_vs_statsmodels_compute": 2.3095539501743465,
+      "speedup_vs_statsmodels_wall": 2.2549917587530124
+    }
+  }
+}

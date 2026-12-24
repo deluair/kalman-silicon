@@ -1,0 +1,184 @@
+{
+  "fetched_at_utc": "2026-12-24T05:52:20Z",
+  "source": "Federal Reserve Economic Data (FRED), Federal Reserve Bank of St. Louis",
+  "citations": [
+    "Koopman, S. J., & Durbin, J. (2000). Fast filtering and smoothing for multivariate state space models. Journal of Time Series Analysis, 21(3), 281-296.",
+    "Durbin, J., & Koopman, S. J. (2012). Time Series Analysis by State Space Methods (2nd ed.). Oxford University Press.",
+    "Stock, J. H., & Watson, M. W. (1989). New Indexes of Coincident and Leading Economic Indicators. NBER Macroeconomics Annual, 4, 351-394."
+  ],
+  "series": {
+    "INDPRO": {
+      "title": "Industrial Production: Total Index",
+      "units": "Index 2017=100, Seasonally Adjusted",
+      "frequency": "Monthly",
+      "role": "Stock-Watson (1989) Coincident Indicator #1",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=INDPRO",
+      "path": "data/raw/INDPRO.csv",
+      "sha256": "18803ae0a322197e7b0f5a4514f665a2779170a7a3ecbb67182d286d0bfbeadc",
+      "n_rows": 1295,
+      "n_valid": 1295,
+      "start_date": "1919-01-01",
+      "end_date": "2026-11-01"
+    },
+    "PAYEMS": {
+      "title": "All Employees, Total Nonfarm",
+      "units": "Thousands of Persons, Seasonally Adjusted",
+      "frequency": "Monthly",
+      "role": "Stock-Watson (1989) Coincident Indicator #2",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=PAYEMS",
+      "path": "data/raw/PAYEMS.csv",
+      "sha256": "29bdd624081ff5b8fbe062c0ef67afc6107c523b4d42407e6f10f089d2b12ad1",
+      "n_rows": 1055,
+      "n_valid": 1055,
+      "start_date": "1939-01-01",
+      "end_date": "2026-11-01"
+    },
+    "RPI": {
+      "title": "Real Personal Income",
+      "units": "Billions of Chained 2017 Dollars, Seasonally Adjusted Annual Rate",
+      "frequency": "Monthly",
+      "role": "Stock-Watson (1989) Coincident Indicator #3",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=RPI",
+      "path": "data/raw/RPI.csv",
+      "sha256": "316ccdeb70c480f432cebb0082beac0f49b905a04df32fba4872c39c80ad81e9",
+      "n_rows": 815,
+      "n_valid": 815,
+      "start_date": "1959-01-01",
+      "end_date": "2026-11-01"
+    },
+    "CMRMTSPL": {
+      "title": "Real Manufacturing and Trade Industries Sales",
+      "units": "Millions of Chained 2017 Dollars, Seasonally Adjusted",
+      "frequency": "Monthly",
+      "role": "Stock-Watson (1989) Coincident Indicator #4 (lags release -> real-time ragged edge)",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=CMRMTSPL",
+      "path": "data/raw/CMRMTSPL.csv",
+      "sha256": "9ae44037666b1cd0489ce04a2fa9bbfcff2419d43b5167481e907379f9217332",
+      "n_rows": 718,
+      "n_valid": 718,
+      "start_date": "1967-01-01",
+      "end_date": "2026-10-01"
+    },
+    "USREC": {
+      "title": "NBER based Recession Indicators for the United States",
+      "units": "+1 or 0",
+      "frequency": "Monthly",
+      "role": "Official NBER recession dating indicator",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=USREC",
+      "path": "data/raw/USREC.csv",
+      "sha256": "30b9e2eab8edc85be57f44080107f65f21b48efc05cb74a81066f4efa8bf0b2c",
+      "n_rows": 2064,
+      "n_valid": 2064,
+      "start_date": "1854-12-01",
+      "end_date": "2026-11-01"
+    },
+    "GDPC1": {
+      "title": "Real Gross Domestic Product",
+      "units": "Billions of Chained 2017 Dollars, Seasonally Adjusted Annual Rate",
+      "frequency": "Quarterly",
+      "role": "Local Linear Trend / Unobserved Components verification",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=GDPC1",
+      "path": "data/raw/GDPC1.csv",
+      "sha256": "f7b5194e63855ae6fa2b9aa7283ada764d3f1437884ab89dbafca4e13f1e0f79",
+      "n_rows": 319,
+      "n_valid": 319,
+      "start_date": "1947-01-01",
+      "end_date": "2026-07-01"
+    },
+    "CPIAUCSL": {
+      "title": "Consumer Price Index for All Urban Consumers: All Items in U.S. City Average",
+      "units": "Index 1982-1984=100, Seasonally Adjusted",
+      "frequency": "Monthly",
+      "role": "Local Level / Local Linear Trend state-space verification",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=CPIAUCSL",
+      "path": "data/raw/CPIAUCSL.csv",
+      "sha256": "4e5106a77e46ea483177288858343ee0d4d121dad1db846e6176d6ea50659080",
+      "n_rows": 959,
+      "n_valid": 958,
+      "start_date": "1947-01-01",
+      "end_date": "2026-11-01"
+    }
+  },
+  "derived_datasets": {
+    "coincident_panel_csv": {
+      "path": "data/coincident_panel.csv",
+      "sha256": "1aec2042b727601b408bd09efe8c66fbb08cfeef81e3444f1a961777cf4db713",
+      "n_periods_total": 718,
+      "n_periods_balanced": 717,
+      "n_missing_cells_in_ragged_edge": 1,
+      "balanced_span": [
+        "1967-02-01",
+        "2026-10-01"
+      ],
+      "ragged_span": [
+        "1967-02-01",
+        "2026-11-01"
+      ],
+      "latest_all_observed_date": "2026-10-01",
+      "latest_any_observed_date": "2026-11-01",
+      "standardization_means": {
+        "INDPRO": 0.15065024857412138,
+        "PAYEMS": 0.1240761790380301,
+        "RPI": 0.23976787355285442,
+        "CMRMTSPL": 0.207216282395349
+      },
+      "standardization_stds": {
+        "INDPRO": 0.955539201755919,
+        "PAYEMS": 0.6052142657080318,
+        "RPI": 1.2220034652557543,
+        "CMRMTSPL": 1.1305073555945102
+      }
+    },
+    "coincident_balanced_y_bin": {
+      "path": "data/coincident_balanced_y.bin",
+      "sha256": "6745e14d8fadbf28364e5142e569ecaf082ce87397ca6510817e9cc3b3c6d905",
+      "shape": [
+        717,
+        4
+      ]
+    },
+    "coincident_ragged_y_bin": {
+      "path": "data/coincident_ragged_y.bin",
+      "sha256": "578239144f25b0355c1b5c79ba7ef771fe6d907d7c862f43cf46a297f4c8f03a",
+      "shape": [
+        718,
+        4
+      ],
+      "n_missing_cells": 1
+    },
+    "gdpc1_log_csv": {
+      "path": "data/gdpc1_log.csv",
+      "sha256": "e580af77604014c1a32b0d9c36b0c4423cfb89685e6677c2963aec166cc160fc",
+      "n_periods": 319,
+      "span": [
+        "1947-01-01",
+        "2026-07-01"
+      ]
+    },
+    "gdpc1_y_bin": {
+      "path": "data/gdpc1_y.bin",
+      "sha256": "d6a728ddb199556a5ce80afd141bee17a45835cf77dde36587bfa9a44f3d450c",
+      "shape": [
+        319,
+        1
+      ]
+    },
+    "cpiaucsl_log_csv": {
+      "path": "data/cpiaucsl_log.csv",
+      "sha256": "934c21b52dd93dd87719ddd9cc7cca6d97943dded00a8acfcbef52c896964a3e",
+      "n_periods": 958,
+      "span": [
+        "1947-01-01",
+        "2026-11-01"
+      ]
+    },
+    "cpiaucsl_y_bin": {
+      "path": "data/cpiaucsl_y.bin",
+      "sha256": "e8d71b395b190bd1740b0d6946ad0240f928bcdfcbc824dcfc27958e52a08cba",
+      "shape": [
+        958,
+        1
+      ]
+    }
+  }
+}
