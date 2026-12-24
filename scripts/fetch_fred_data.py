@@ -2,7 +2,7 @@
 """Download real public US macroeconomic time series from FRED and build clean datasets.
 
 Primary-source series (Federal Reserve Economic Data, Federal Reserve Bank of St. Louis):
-  - INDPRO   : Industrial Production: Total Index (Index 2017=100, Monthly, SA)
+  - INDPRO   : Industrial Production: Total Index (Index 2022=100, Monthly, SA)
   - PAYEMS   : All Employees, Total Nonfarm (Thousands of Persons, Monthly, SA)
   - RPI      : Real Personal Income (Billions of Chained 2017 Dollars, Monthly, SAAR)
   - CMRMTSPL : Real Manufacturing and Trade Industries Sales (Millions of Chained 2017 Dollars, Monthly, SA)
@@ -10,12 +10,14 @@ Primary-source series (Federal Reserve Economic Data, Federal Reserve Bank of St
   - GDPC1    : Real Gross Domestic Product (Billions of Chained 2017 Dollars, Quarterly, SAAR)
   - CPIAUCSL : Consumer Price Index for All Urban Consumers: All Items (Monthly, SA)
 
-Saves raw CSVs, merged Stock & Watson (1989) coincident indicator panel, univariate
-macro series (GDPC1, CPIAUCSL), packed FP64 binaries, and SHA-256 manifest.json.
+Saves raw CSVs, merged Commerce-Department-style 4-series coincident indicator panel
+(Stock-Watson 1989 DFM framework), univariate macro series (GDPC1, CPIAUCSL with calendar
+gaps preserved as NaN), packed FP64 binaries, and LF-normalized SHA-256 manifest.json.
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
 import datetime as dt
 import hashlib
@@ -34,27 +36,27 @@ FRED_BASE = "https://fred.stlouisfed.org/graph/fredgraph.csv?id="
 SERIES_META = {
     "INDPRO": {
         "title": "Industrial Production: Total Index",
-        "units": "Index 2017=100, Seasonally Adjusted",
+        "units": "Index 2022=100, Seasonally Adjusted",
         "frequency": "Monthly",
-        "role": "Stock-Watson (1989) Coincident Indicator #1",
+        "role": "Commerce-Department-style Coincident Indicator #1 (Stock-Watson DFM panel)",
     },
     "PAYEMS": {
         "title": "All Employees, Total Nonfarm",
         "units": "Thousands of Persons, Seasonally Adjusted",
         "frequency": "Monthly",
-        "role": "Stock-Watson (1989) Coincident Indicator #2",
+        "role": "Commerce-Department-style Coincident Indicator #2 (payroll employment; Stock-Watson 1989 used employee-hours)",
     },
     "RPI": {
         "title": "Real Personal Income",
         "units": "Billions of Chained 2017 Dollars, Seasonally Adjusted Annual Rate",
         "frequency": "Monthly",
-        "role": "Stock-Watson (1989) Coincident Indicator #3",
+        "role": "Commerce-Department-style Coincident Indicator #3 (total RPI incl. transfers; Stock-Watson 1989 used W875RX1 less transfers)",
     },
     "CMRMTSPL": {
         "title": "Real Manufacturing and Trade Industries Sales",
         "units": "Millions of Chained 2017 Dollars, Seasonally Adjusted",
         "frequency": "Monthly",
-        "role": "Stock-Watson (1989) Coincident Indicator #4 (lags release -> real-time ragged edge)",
+        "role": "Commerce-Department-style Coincident Indicator #4 (1-month release lag -> real-time ragged edge)",
     },
     "USREC": {
         "title": "NBER based Recession Indicators for the United States",
@@ -72,7 +74,7 @@ SERIES_META = {
         "title": "Consumer Price Index for All Urban Consumers: All Items in U.S. City Average",
         "units": "Index 1982-1984=100, Seasonally Adjusted",
         "frequency": "Monthly",
-        "role": "Local Level / Local Linear Trend state-space verification",
+        "role": "Local Level state-space verification (Oct 2025 missing due to BLS lapse; preserved as NaN)",
     },
 }
 
@@ -87,18 +89,9 @@ def sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def download_fred_csv(series_id: str, dst: pathlib.Path) -> list[tuple[str, float | None]]:
-    url = f"{FRED_BASE}{series_id}"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(
-        ["curl", "-fsSL", "--retry", "3", "--max-time", "30", "-A", "curl/8.7", url, "-o", str(dst)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    _ = res
+def parse_fred_csv(series_id: str, path: pathlib.Path) -> list[tuple[str, float | None]]:
     rows: list[tuple[str, float | None]] = []
-    with dst.open("r", encoding="utf-8") as f:
+    with path.open("r", encoding="utf-8") as f:
         reader = csv.reader(f)
         header = next(reader)
         if len(header) != 2 or header[1] != series_id:
@@ -112,16 +105,41 @@ def download_fred_csv(series_id: str, dst: pathlib.Path) -> list[tuple[str, floa
     return rows
 
 
+def download_fred_csv(series_id: str, dst: pathlib.Path) -> list[tuple[str, float | None]]:
+    url = f"{FRED_BASE}{series_id}"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["curl", "-fsSL", "--retry", "3", "--max-time", "30", "-A", "curl/8.7", url, "-o", str(dst)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return parse_fred_csv(series_id, dst)
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Fetch FRED CSVs and build LF-normalized datasets.")
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help="Rebuild derived datasets and manifest.json from existing data/raw/*.csv without downloading.",
+    )
+    args = parser.parse_args()
+
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    fetched_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    manifest_path = DATA_DIR / "manifest.json"
+    if args.local and manifest_path.is_file():
+        old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        fetched_at = old_manifest.get("fetched_at_utc", dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    else:
+        fetched_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     series_data: dict[str, dict[str, float | None]] = {}
     raw_manifest: dict[str, dict] = {}
 
     for sid, meta in SERIES_META.items():
         dst = RAW_DIR / f"{sid}.csv"
-        rows = download_fred_csv(sid, dst)
+        rows = parse_fred_csv(sid, dst) if args.local else download_fred_csv(sid, dst)
         valid_rows = [(d, v) for d, v in rows if v is not None]
         series_data[sid] = dict(rows)
         raw_manifest[sid] = {
@@ -189,7 +207,7 @@ def main() -> None:
         + [f"z_{c}" for c in COINCIDENT_COLS]
     )
     with panel_csv.open("w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
+        w = csv.writer(f, lineterminator="\n")
         w.writerow(fieldnames)
         for r in growth_rows:
             row_out: list[str] = [str(r["date"]), f"{int(r['USREC'] or 0)}"]
@@ -229,7 +247,7 @@ def main() -> None:
     gdpc1_rows = [(d, 100.0 * math.log(v)) for d, v in sorted(series_data["GDPC1"].items()) if v is not None and v > 0]
     gdpc1_csv = DATA_DIR / "gdpc1_log.csv"
     with gdpc1_csv.open("w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
+        w = csv.writer(f, lineterminator="\n")
         w.writerow(["date", "log100_GDPC1"])
         for d, v in gdpc1_rows:
             w.writerow([d, f"{v:.12f}"])
@@ -240,19 +258,25 @@ def main() -> None:
         for _, v in gdpc1_rows:
             f.write(struct.pack("<d", v))
 
-    cpi_rows = [(d, 100.0 * math.log(v)) for d, v in sorted(series_data["CPIAUCSL"].items()) if v is not None and v > 0]
+    # Preserve every monthly calendar row in CPIAUCSL (including Oct 2025 BLS lapse as NaN!)
+    # so the Kalman filter maintains strict 1-month state transitions without compressing Sep->Nov.
+    cpi_rows: list[tuple[str, float | None]] = [
+        (d, (100.0 * math.log(v)) if (v is not None and v > 0) else None)
+        for d, v in sorted(series_data["CPIAUCSL"].items())
+    ]
+    n_cpi_missing = sum(1 for _, v in cpi_rows if v is None)
     cpi_csv = DATA_DIR / "cpiaucsl_log.csv"
     with cpi_csv.open("w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
+        w = csv.writer(f, lineterminator="\n")
         w.writerow(["date", "log100_CPIAUCSL"])
         for d, v in cpi_rows:
-            w.writerow([d, f"{v:.12f}"])
+            w.writerow([d, "" if v is None else f"{v:.12f}"])
 
     cpi_bin = DATA_DIR / "cpiaucsl_y.bin"
     with cpi_bin.open("wb") as f:
         f.write(struct.pack("<QQ", len(cpi_rows), 1))
         for _, v in cpi_rows:
-            f.write(struct.pack("<d", v))
+            f.write(struct.pack("<d", float("nan") if v is None else v))
 
     manifest = {
         "fetched_at_utc": fetched_at,
@@ -303,17 +327,19 @@ def main() -> None:
                 "path": "data/cpiaucsl_log.csv",
                 "sha256": sha256_file(cpi_csv),
                 "n_periods": len(cpi_rows),
+                "n_valid": len(cpi_rows) - n_cpi_missing,
+                "n_missing_cells": n_cpi_missing,
                 "span": [cpi_rows[0][0], cpi_rows[-1][0]],
             },
             "cpiaucsl_y_bin": {
                 "path": "data/cpiaucsl_y.bin",
                 "sha256": sha256_file(cpi_bin),
                 "shape": [len(cpi_rows), 1],
+                "n_missing_cells": n_cpi_missing,
             },
         },
     }
 
-    manifest_path = DATA_DIR / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"\nWrote {manifest_path}")
     print(

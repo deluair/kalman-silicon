@@ -22,6 +22,11 @@
 
 #define KALMAN_MAGIC 0x31304E414D4C414BULL /* "KALMAN01" little-endian */
 #define LOG_2PI 1.83787706640934548356065947281123527972
+#define MAX_DIM_PM 4096ULL
+#define MAX_DIM_TN 16777216ULL /* 2^24 */
+#define F_MIN_VALID 1e-15
+#define F_MAX_VALID 1e300
+#define V_TOL_DEGEN 1e-12
 
 static inline uint64_t read_cntvct(void) {
     uint64_t v;
@@ -139,7 +144,25 @@ static double kalman_filter_univariate(
                 F += zi[r] * s;
             }
 
-            if (F > 0.0) {
+            if (!(F > 0.0) || !isfinite(F) || F >= F_MAX_VALID) {
+                if (n_obs_out) *n_obs_out = n_obs;
+                return -INFINITY;
+            }
+            if (F < F_MIN_VALID) {
+                if (!(fabs(v) <= V_TOL_DEGEN)) {
+                    if (n_obs_out) *n_obs_out = n_obs;
+                    return -INFINITY;
+                }
+                if (save_history) {
+                    v_out[t * p + i] = v;
+                    F_out[t * p + i] = 0.0;
+                    Finv_hist[t * p + i] = 0.0;
+                    memset(K_hist + (t * p + i) * m, 0, m * sizeof(double));
+                }
+                continue;
+            }
+
+            {
                 double Finv = 1.0 / F;
                 loglik += -0.5 * (LOG_2PI + log(F) + v * v * Finv);
                 n_obs++;
@@ -164,13 +187,6 @@ static double kalman_filter_univariate(
                     F_out[t * p + i] = F;
                     Finv_hist[t * p + i] = Finv;
                     memcpy(K_hist + (t * p + i) * m, K_vec, m * sizeof(double));
-                }
-            } else {
-                if (save_history) {
-                    v_out[t * p + i] = v;
-                    F_out[t * p + i] = 0.0;
-                    Finv_hist[t * p + i] = 0.0;
-                    memset(K_hist + (t * p + i) * m, 0, m * sizeof(double));
                 }
             }
         }
@@ -344,10 +360,26 @@ int main(int argc, char **argv) {
     uint64_t mode = hdr[4];
     uint64_t n_evals = hdr[5];
 
+    if (T == 0 || p == 0 || m == 0 || n_evals == 0 ||
+        T > MAX_DIM_TN || n_evals > MAX_DIM_TN ||
+        p > MAX_DIM_PM || m > MAX_DIM_PM ||
+        mode > 1 || (mode == 0 && n_evals != 1)) {
+        fprintf(stderr, "Invalid header dimensions or mode\n");
+        munmap(mapped, fsize);
+        return 2;
+    }
+
     uint64_t param_doubles = p * m + 2 * p + 2 * m + 3 * m * m;
-    size_t expected = 64 + (size_t)(T * p + n_evals * param_doubles) * sizeof(double);
-    if (fsize < expected) {
-        fprintf(stderr, "Truncated input file\n");
+    uint64_t total_doubles = 0;
+    uint64_t payload_bytes = 0;
+    uint64_t expected = 0;
+    if (__builtin_mul_overflow(T, p, &total_doubles) ||
+        __builtin_mul_overflow(n_evals, param_doubles, &payload_bytes) ||
+        __builtin_add_overflow(total_doubles, payload_bytes, &total_doubles) ||
+        __builtin_mul_overflow(total_doubles, (uint64_t)sizeof(double), &payload_bytes) ||
+        __builtin_add_overflow(payload_bytes, 64ULL, &expected) ||
+        fsize < (size_t)expected) {
+        fprintf(stderr, "Truncated or overflowing input file\n");
         munmap(mapped, fsize);
         return 2;
     }
@@ -356,30 +388,37 @@ int main(int argc, char **argv) {
     const double *params_base = Y + T * p;
 
     /* Scratch buffers */
-    double *a = (double *)malloc(m * sizeof(double));
-    double *P = (double *)malloc(m * m * sizeof(double));
-    double *g = (double *)malloc(m * sizeof(double));
-    double *K_vec = (double *)malloc(m * sizeof(double));
-    double *a_tmp = (double *)malloc(m * sizeof(double));
-    double *W_mat = (double *)malloc(m * m * sizeof(double));
+    double *a = (double *)calloc(m, sizeof(double));
+    double *P = (double *)calloc(m * m, sizeof(double));
+    double *g = (double *)calloc(m, sizeof(double));
+    double *K_vec = (double *)calloc(m, sizeof(double));
+    double *a_tmp = (double *)calloc(m, sizeof(double));
+    double *W_mat = (double *)calloc(m * m, sizeof(double));
+    if (!a || !P || !g || !K_vec || !a_tmp || !W_mat) {
+        munmap(mapped, fsize);
+        return 3;
+    }
 
     uint64_t frq = read_cntfrq();
 
     if (mode == 0) {
-        size_t out_doubles = 2 * T * m + 2 * T * p;
+        size_t out_doubles = 2 * (size_t)T * (size_t)m + 2 * (size_t)T * (size_t)p;
         size_t out_bytes = 48 + out_doubles * sizeof(double);
-        uint8_t *out_buf = (uint8_t *)malloc(out_bytes);
+        uint8_t *out_buf = (uint8_t *)calloc(1, out_bytes);
+        double *a_pred_hist = (double *)calloc((size_t)T * (size_t)m, sizeof(double));
+        double *P_pred_hist = (double *)calloc((size_t)T * (size_t)m * (size_t)m, sizeof(double));
+        double *Finv_hist = (double *)calloc((size_t)T * (size_t)p, sizeof(double));
+        double *K_hist = (double *)calloc((size_t)T * (size_t)p * (size_t)m, sizeof(double));
+        double *r_vec = (double *)calloc(m, sizeof(double));
+        double *r_tmp = (double *)calloc(m, sizeof(double));
+        if (!out_buf || !a_pred_hist || !P_pred_hist || !Finv_hist || !K_hist || !r_vec || !r_tmp) {
+            munmap(mapped, fsize);
+            return 3;
+        }
         double *a_filt_out = (double *)(out_buf + 48);
         double *a_smooth_out = a_filt_out + T * m;
         double *v_out = a_smooth_out + T * m;
         double *F_out = v_out + T * p;
-
-        double *a_pred_hist = (double *)malloc(T * m * sizeof(double));
-        double *P_pred_hist = (double *)malloc(T * m * m * sizeof(double));
-        double *Finv_hist = (double *)malloc(T * p * sizeof(double));
-        double *K_hist = (double *)malloc(T * p * m * sizeof(double));
-        double *r_vec = (double *)malloc(m * sizeof(double));
-        double *r_tmp = (double *)malloc(m * sizeof(double));
 
         ParamView pv = bind_params(params_base, p, m);
         uint64_t n_obs = 0;
@@ -390,10 +429,12 @@ int main(int argc, char **argv) {
             a, P, g, K_vec, a_tmp, W_mat,
             a_pred_hist, P_pred_hist, a_filt_out, v_out, F_out, Finv_hist, K_hist, &n_obs
         );
-        kalman_smoother_univariate(
-            T, p, m, &pv, a_pred_hist, P_pred_hist, v_out, Finv_hist, K_hist,
-            a_smooth_out, r_vec, r_tmp
-        );
+        if (isfinite(ll)) {
+            kalman_smoother_univariate(
+                T, p, m, &pv, a_pred_hist, P_pred_hist, v_out, Finv_hist, K_hist,
+                a_smooth_out, r_vec, r_tmp
+            );
+        }
         uint64_t t1 = read_cntvct();
         uint64_t ns = ticks_to_ns(t1 - t0, frq);
 
@@ -418,7 +459,11 @@ int main(int argc, char **argv) {
         free(r_tmp);
     } else {
         size_t out_bytes = 32 + (size_t)n_evals * sizeof(double);
-        uint8_t *out_buf = (uint8_t *)malloc(out_bytes);
+        uint8_t *out_buf = (uint8_t *)calloc(1, out_bytes);
+        if (!out_buf) {
+            munmap(mapped, fsize);
+            return 3;
+        }
         double *ll_out = (double *)(out_buf + 32);
 
         uint64_t t0 = read_cntvct();

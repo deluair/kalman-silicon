@@ -9,7 +9,8 @@ import subprocess
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BINARY = REPO_ROOT / "dist" / "kalman_arm64"
 
-PRIVATE_PATH_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+")
+PRIVATE_PATH_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|\$HOME/dotfiles")
+PERSONAL_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@(?!users\.noreply\.github\.com)[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 TEXT_SUFFIXES = {
     ".py",
@@ -34,7 +35,7 @@ def test_binary_exists_and_size_under_64kib() -> None:
 
 def test_zero_external_symbols_nm_u() -> None:
     res = subprocess.run(["nm", "-u", str(BINARY)], capture_output=True, text=True, check=False)
-    # macOS `nm -u` outputs nothing on stdout (or "no symbols" on stderr) when zero undefined symbols exist
+    assert res.returncode == 0, f"nm -u failed with exit {res.returncode}: {res.stderr}"
     assert res.stdout.strip() == "", f"Unexpected external symbols in {BINARY}:\n{res.stdout}"
 
 
@@ -56,14 +57,14 @@ def test_neon_opcodes_present_and_no_invalid_words() -> None:
         assert opcode in disasm, f"Expected 128-bit NEON FP64 opcode `{opcode}` missing from binary"
 
 
-def test_zero_mov_reg_sp_in_disassembly() -> None:
+def test_zero_mov_reg_sp_or_xzr_in_disassembly() -> None:
     res = subprocess.run(["otool", "-tvj", str(BINARY)], capture_output=True, text=True, check=True)
     bad = [
         ln
         for ln in res.stdout.splitlines()
-        if re.search(r"\bmov\s+x\d+,\s*sp\b", ln, flags=re.IGNORECASE)
+        if re.search(r"\bmov\s+x\d+,\s*(?:sp|xzr)\b", ln, flags=re.IGNORECASE)
     ]
-    assert bad == [], "Forbidden `mov x*, sp` instruction found:\n" + "\n".join(bad[:10])
+    assert bad == [], "Forbidden `mov x*, sp/xzr` instruction found:\n" + "\n".join(bad[:10])
 
 
 def test_no_private_local_paths_or_workflows() -> None:
@@ -85,6 +86,6 @@ def test_no_private_local_paths_or_workflows() -> None:
             continue
         txt = path.read_text(encoding="utf-8", errors="ignore")
         for idx, line in enumerate(txt.splitlines(), start=1):
-            if PRIVATE_PATH_RE.search(line):
+            if PRIVATE_PATH_RE.search(line) or PERSONAL_EMAIL_RE.search(line):
                 offenders.append(f"{path.relative_to(REPO_ROOT)}:{idx}: {line.strip()[:100]}")
-    assert offenders == [], "Hardcoded private paths found:\n" + "\n".join(offenders[:15])
+    assert offenders == [], "Hardcoded private paths or personal emails found:\n" + "\n".join(offenders[:15])

@@ -142,7 +142,7 @@ def _emit_inline_dot(
 
 
 def emit_log_f64_subroutine(asm: Arm64Asm) -> None:
-    """Exact IEEE-754 FP64 natural logarithm ln(D0) -> D0 (zero libm, < 1 ULP error).
+    """IEEE-754 FP64 natural logarithm ln(D0) -> D0 (zero libm, < 2 ULP observed).
 
     Range reduction: x = 2^k * m with m in [sqrt(2)/2, sqrt(2)].
     Let u = (m - 1) / (m + 1), |u| <= 0.171573, s = u^2 <= 0.029437.
@@ -152,7 +152,7 @@ def emit_log_f64_subroutine(asm: Arm64Asm) -> None:
       V4 = V4 + V5 * s^4
       P(s) = V4[0] + V4[1] * s^2
     Only 3 NEON fmla.2d + 1 scalar fmadd_d (half the critical-path latency of Horner!).
-    Cody-Waite split ln(2) = LN2_HI + LN2_LO preserves full 53-bit precision.
+    Exact 53-bit Cody-Waite split ln(2) = LN2_HI + LN2_LO (LN2_HI has 21 trailing zero bits).
     """
     asm.add_f64_const("_c_two54", float(1 << 54))
     asm.add_f64_const("_c_sqrt2", math.sqrt(2.0))
@@ -163,8 +163,8 @@ def emit_log_f64_subroutine(asm: Arm64Asm) -> None:
     asm.add_f64x2_const("_c_v11_15", 1.0 / 11.0, 1.0 / 15.0)
     asm.add_f64x2_const("_c_v13_17", 1.0 / 13.0, 1.0 / 17.0)
     asm.add_f64x2_const("_c_v0_19", 0.0, 1.0 / 19.0)
-    ln2_hi = 0.693147180369123816490
-    ln2_lo = math.log(2.0) - ln2_hi
+    ln2_hi = float.fromhex("0x1.62e42fee00000p-1")
+    ln2_lo = 1.90821492927058770002e-10
     asm.add_f64_const("_c_ln2_hi", ln2_hi)
     asm.add_f64_const("_c_ln2_lo", ln2_lo)
 
@@ -346,10 +346,14 @@ def emit_kalman_filter_subroutine(asm: Arm64Asm) -> None:
       - 2-row shared-load NEON g = P * z_i and rank-1 P -= K * g^T downdate (fmls.2d)
       - 2-row x 4-col register-blocked NEON W = T * P (4 concurrent FMA chains in V0,V3,V16,V17)
       - Dual-j shared-W symmetric NEON P_next = W * T^T + Q*
-      - Vectorized NEON Estrin ln(F) (< 1 ULP, zero libm)
+      - Vectorized NEON Estrin ln(F) (< 2 ULP observed, zero libm)
     """
     asm.add_f64_const("_c_log2pi", math.log(2.0 * math.pi))
     asm.add_f64_const("_c_neghalf", -0.5)
+    asm.add_f64_const("_c_f_min", 1e-15)
+    asm.add_f64_const("_c_f_max", 1e300)
+    asm.add_f64_const("_c_v_tol", 1e-12)
+    asm.add_f64_const("_c_neg_inf", float("-inf"))
 
     asm.label("_kalman_filter")
     asm.stp_pre(FP, LR, SP, -16)
@@ -483,8 +487,31 @@ def emit_kalman_filter_subroutine(asm: Arm64Asm) -> None:
     asm.fmadd_d(10, 1, 0, 10)
     asm.label("_kf_g_done")
 
+    # Validate innovation variance F (D10):
+    #   - 1e-15 <= F < 1e300: normal positive-definite Kalman update
+    #   - F <= 0, NaN, or >= 1e300 (+Inf): invalid parameter draw -> return -Inf
+    #   - 0 < F < 1e-15: reject (-Inf) unless |v| <= 1e-12 (consistent deterministic obs)
+    asm.ldr_d_lit(1, "_c_f_min")
+    asm.fcmp_d(10, 1)
+    asm.b_cond("lt", "_kf_check_small_F")
+    asm.ldr_d_lit(1, "_c_f_max")
+    asm.fcmp_d(10, 1)
+    asm.b_cond("ge", "_kf_invalid_ll")
+    asm.b("_kf_F_valid")
+
+    asm.label("_kf_check_small_F")
     asm.fcmp_d_zero(10)
-    asm.b_cond("le", "_kf_obs_zero_F")
+    asm.b_cond("gt", "_kf_F_pos_tiny")
+    asm.b("_kf_invalid_ll")
+
+    asm.label("_kf_F_pos_tiny")
+    asm.fabs_d(1, 9)
+    asm.ldr_d_lit(2, "_c_v_tol")
+    asm.fcmp_d(1, 2)
+    asm.b_cond("ls", "_kf_obs_zero_F")
+    asm.b("_kf_invalid_ll")
+
+    asm.label("_kf_F_valid")
 
     asm.ldr_d_lit(1, "_c_one")
     asm.fdiv_d(11, 1, 10)
@@ -928,6 +955,9 @@ def emit_kalman_filter_subroutine(asm: Arm64Asm) -> None:
     asm.add_imm(20, 20, 1)
     asm.b("_kf_t_loop")
 
+    asm.label("_kf_invalid_ll")
+    asm.ldr_d_lit(8, "_c_neg_inf")
+
     asm.label("_kf_t_done")
     asm.str(26, 19, CTX_N_OBS)
     asm.fmov_d(0, 8)
@@ -1124,11 +1154,29 @@ def build_kalman_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.ldr(27, 22, 32)
     asm.ldr(28, 22, 40)
 
+    # Validate dimensions, mode, and overflow-safe bounds:
+    #   1 <= T <= 16_777_216 (2^24), 1 <= p <= 4096, 1 <= m <= 4096,
+    #   mode in {0, 1}, 1 <= n_evals <= 16_777_216, and mode == 0 => n_evals == 1.
+    # Every downstream 64-bit size calculation stays strictly < 2^54 (zero overflow).
     asm.cbz(24, "_bad_hdr")
     asm.cbz(25, "_bad_hdr")
     asm.cbz(26, "_bad_hdr")
     asm.cbz(28, "_bad_hdr")
-    asm.b("_hdr_dims_ok")
+    asm.cmp_imm(27, 1)
+    asm.b_cond("hi", "_bad_hdr")
+    asm.mov_imm64(3, 16_777_216)
+    asm.cmp(24, 3)
+    asm.b_cond("hi", "_bad_hdr")
+    asm.cmp(28, 3)
+    asm.b_cond("hi", "_bad_hdr")
+    asm.mov_imm64(3, 4096)
+    asm.cmp(25, 3)
+    asm.b_cond("hi", "_bad_hdr")
+    asm.cmp(26, 3)
+    asm.b_cond("hi", "_bad_hdr")
+    asm.cbnz(27, "_hdr_dims_ok")
+    asm.cmp_imm(28, 1)
+    asm.b_cond("eq", "_hdr_dims_ok")
     asm.label("_bad_hdr")
     emit_exit(asm, 2)
 
@@ -1292,7 +1340,13 @@ def build_kalman_binary(out_path: pathlib.Path | None = None) -> dict:
     asm.movz(0, 1)
     asm.bl("_kalman_filter")
     asm.fmov_d(8, 0)
+    # Skip smoother if filter rejected invalid parameters (loglik is NaN or +/-Inf)
+    asm.fmov_x_d(0, 8)
+    asm.ubfx(1, 0, 52, 11)
+    asm.cmp_imm(1, 2047)
+    asm.b_cond("eq", "_m0_skip_smoother")
     asm.bl("_kalman_smoother")
+    asm.label("_m0_skip_smoother")
     asm.mrs_cntvct_el0(21)
 
     asm.sub(0, 21, 20)

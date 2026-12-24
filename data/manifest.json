@@ -9,9 +9,9 @@
   "series": {
     "INDPRO": {
       "title": "Industrial Production: Total Index",
-      "units": "Index 2017=100, Seasonally Adjusted",
+      "units": "Index 2022=100, Seasonally Adjusted",
       "frequency": "Monthly",
-      "role": "Stock-Watson (1989) Coincident Indicator #1",
+      "role": "Commerce-Department-style Coincident Indicator #1 (Stock-Watson DFM panel)",
       "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=INDPRO",
       "path": "data/raw/INDPRO.csv",
       "sha256": "18803ae0a322197e7b0f5a4514f665a2779170a7a3ecbb67182d286d0bfbeadc",
@@ -24,7 +24,7 @@
       "title": "All Employees, Total Nonfarm",
       "units": "Thousands of Persons, Seasonally Adjusted",
       "frequency": "Monthly",
-      "role": "Stock-Watson (1989) Coincident Indicator #2",
+      "role": "Commerce-Department-style Coincident Indicator #2 (payroll employment; Stock-Watson 1989 used employee-hours)",
       "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=PAYEMS",
       "path": "data/raw/PAYEMS.csv",
       "sha256": "29bdd624081ff5b8fbe062c0ef67afc6107c523b4d42407e6f10f089d2b12ad1",
@@ -37,7 +37,7 @@
       "title": "Real Personal Income",
       "units": "Billions of Chained 2017 Dollars, Seasonally Adjusted Annual Rate",
       "frequency": "Monthly",
-      "role": "Stock-Watson (1989) Coincident Indicator #3",
+      "role": "Commerce-Department-style Coincident Indicator #3 (total RPI incl. transfers; Stock-Watson 1989 used W875RX1 less transfers)",
       "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=RPI",
       "path": "data/raw/RPI.csv",
       "sha256": "316ccdeb70c480f432cebb0082beac0f49b905a04df32fba4872c39c80ad81e9",
@@ -50,7 +50,7 @@
       "title": "Real Manufacturing and Trade Industries Sales",
       "units": "Millions of Chained 2017 Dollars, Seasonally Adjusted",
       "frequency": "Monthly",
-      "role": "Stock-Watson (1989) Coincident Indicator #4 (lags release -> real-time ragged edge)",
+      "role": "Commerce-Department-style Coincident Indicator #4 (1-month release lag -> real-time ragged edge)",
       "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=CMRMTSPL",
       "path": "data/raw/CMRMTSPL.csv",
       "sha256": "9ae44037666b1cd0489ce04a2fa9bbfcff2419d43b5167481e907379f9217332",
@@ -89,7 +89,7 @@
       "title": "Consumer Price Index for All Urban Consumers: All Items in U.S. City Average",
       "units": "Index 1982-1984=100, Seasonally Adjusted",
       "frequency": "Monthly",
-      "role": "Local Level / Local Linear Trend state-space verification",
+      "role": "Local Level state-space verification (Oct 2025 missing due to BLS lapse; preserved as NaN)",
       "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=CPIAUCSL",
       "path": "data/raw/CPIAUCSL.csv",
       "sha256": "4e5106a77e46ea483177288858343ee0d4d121dad1db846e6176d6ea50659080",
@@ -102,7 +102,7 @@
   "derived_datasets": {
     "coincident_panel_csv": {
       "path": "data/coincident_panel.csv",
-      "sha256": "1aec2042b727601b408bd09efe8c66fbb08cfeef81e3444f1a961777cf4db713",
+      "sha256": "5ac2accf044f3a35283d0245b2a7e2a0cbc11f25ed8d90477bfddaadda65c5af",
       "n_periods_total": 718,
       "n_periods_balanced": 717,
       "n_missing_cells_in_ragged_edge": 1,
@@ -148,7 +148,7 @@
     },
     "gdpc1_log_csv": {
       "path": "data/gdpc1_log.csv",
-      "sha256": "e580af77604014c1a32b0d9c36b0c4423cfb89685e6677c2963aec166cc160fc",
+      "sha256": "1d9871186bb9612b828cd3abfb95b093968ad60509f8efbbe87ac37122854467",
       "n_periods": 319,
       "span": [
         "1947-01-01",
@@ -165,8 +165,10 @@
     },
     "cpiaucsl_log_csv": {
       "path": "data/cpiaucsl_log.csv",
-      "sha256": "934c21b52dd93dd87719ddd9cc7cca6d97943dded00a8acfcbef52c896964a3e",
-      "n_periods": 958,
+      "sha256": "535c8177bd8f3b6c78148fe3d22322bf6afc3646ce878cfa2598f4ce9e46d6ba",
+      "n_periods": 959,
+      "n_valid": 958,
+      "n_missing_cells": 1,
       "span": [
         "1947-01-01",
         "2026-11-01"
@@ -174,11 +176,12 @@
     },
     "cpiaucsl_y_bin": {
       "path": "data/cpiaucsl_y.bin",
-      "sha256": "e8d71b395b190bd1740b0d6946ad0240f928bcdfcbc824dcfc27958e52a08cba",
+      "sha256": "e757fa1138e55bae19a6ecefa7f268f87a93442666d698d3f7561e82777abce3",
       "shape": [
-        958,
+        959,
         1
-      ]
+      ],
+      "n_missing_cells": 1
     }
   }
 }

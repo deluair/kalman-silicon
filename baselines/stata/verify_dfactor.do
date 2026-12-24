@@ -1,11 +1,11 @@
-* Reproducible StataNow SE oracle for Stock & Watson (1989) 4-indicator
+* Reproducible StataNow SE oracle for Commerce-Department-style 4-indicator
 * Dynamic Factor Model on real FRED coincident indicators (1967-02 .. 2026-10).
-* Run: stata-se -b do baselines/stata/verify_dfactor.do
+* Run from repository root: stata-se -b do baselines/stata/verify_dfactor.do
 
 clear all
 set more off
 
-import delimited "coincident_panel.csv", clear asdouble
+import delimited "data/coincident_panel.csv", clear asdouble
 drop if missing(z_indpro) | missing(z_payems) | missing(z_rpi) | missing(z_cmrmtspl)
 gen t = _n
 tsset t
@@ -27,4 +27,4 @@ forvalues j = 1/`cols' {
 predict double f_filt, factor smethod(filter)
 predict double f_smooth, factor smethod(smooth)
 format f_filt f_smooth %22.15g
-export delimited t date f_filt f_smooth using "stata_dfm_oracle.csv", replace
+export delimited t date f_filt f_smooth using "baselines/stata/stata_dfm_oracle.csv", replace

@@ -48,7 +48,7 @@ def emit_write_literal(asm: Arm64Asm, label: str, text: bytes) -> None:
 def emit_mmap_anon(asm: Arm64Asm, size_reg: int, dst_reg: int) -> None:
     """Allocate anonymous RW virtual memory directly from XNU via SYS_mmap (no malloc!).
 
-    Clobbers x0-x5, x16. Result pointer placed in dst_reg.
+    Clobbers x0-x5, x16. Result pointer placed in dst_reg. Exits with code 3 on failure.
     """
     asm.movz(0, 0)  # addr = NULL
     if size_reg != 1:
@@ -59,6 +59,10 @@ def emit_mmap_anon(asm: Arm64Asm, size_reg: int, dst_reg: int) -> None:
     asm.movz(5, 0)  # offset = 0
     asm.movz(16, SYS_MMAP)
     asm.svc(0x80)
+    ok_lbl = f"_mmap_anon_ok_{asm.pc_offset}"
+    asm.b_cond("cc", ok_lbl)
+    emit_exit(asm, 3)
+    asm.label(ok_lbl)
     if dst_reg != 0:
         asm.mov(dst_reg, 0)
 
@@ -104,37 +108,84 @@ def emit_open_and_mmap_ro(asm: Arm64Asm, path_ptr_reg: int, map_len: int, dst_pt
 def emit_print_f64_subroutine(asm: Arm64Asm, fn_label: str = "_print_f64") -> None:
     """Emit standalone raw ARM64 subroutine printing D0 as `[-]INT.FFFFFFFFF` (9 decimals) to stdout.
 
-    Zero libc, zero snprintf! Uses pure ARM64 fcvtns + udiv/msub + SYS_write.
+    Zero libc, zero snprintf! Safely prints `nan`, `inf`, `-inf`, and guards large finite
+    magnitudes (`|d0| >= 9e18`) against integer conversion saturation.
     Preserves callee-saved registers x19-x28 and FP/LR; clobbers x0-x16, d0-d3.
     """
     scale_lbl = f"{fn_label}_scale1e9"
     half_lbl = f"{fn_label}_half"
+    max_lbl = f"{fn_label}_max_print"
     asm.add_f64_const(scale_lbl, 1_000_000_000.0)
     asm.add_f64_const(half_lbl, 0.5)
+    asm.add_f64_const(max_lbl, 9_000_000_000_000_000_000.0)
+
+    ret_lbl = f"{fn_label}_ret"
+    not_nan = f"{fn_label}_not_nan"
+    is_finite = f"{fn_label}_is_finite"
+    neg_inf = f"{fn_label}_neg_inf"
+    non_neg = f"{fn_label}_nonneg"
+    in_range = f"{fn_label}_in_range"
+    neg_ovf = f"{fn_label}_neg_ovf"
+    no_carry = f"{fn_label}_no_carry"
 
     asm.label(fn_label)
     asm.stp_pre(FP, LR, SP, -16)
     asm.sub_imm(SP, SP, 64)  # 64-byte stack string buffer at SP
 
-    # Handle sign: if d0 < 0, set x9 = 1 and negate d0
+    # Guard NaN: fcmp d0, d0 sets V=1 iff NaN
+    asm.fcmp_d(0, 0)
+    asm.b_cond("vc", not_nan)
+    emit_write_literal(asm, f"{fn_label}_s_nan", b"nan")
+    asm.b(ret_lbl)
+
+    asm.label(not_nan)
+    # Guard +Inf / -Inf: IEEE-754 exponent == 0x7FF (2047)
+    asm.fmov_x_d(10, 0)
+    asm.ubfx(11, 10, 52, 11)
+    asm.cmp_imm(11, 2047)
+    asm.b_cond("ne", is_finite)
+    asm.tbnz(10, 63, neg_inf)
+    emit_write_literal(asm, f"{fn_label}_s_inf", b"inf")
+    asm.b(ret_lbl)
+    asm.label(neg_inf)
+    emit_write_literal(asm, f"{fn_label}_s_ninf", b"-inf")
+    asm.b(ret_lbl)
+
+    asm.label(is_finite)
+    # Handle sign: if d0 < 0, set x9 = 1 and negate d0 (safe: NaN already handled)
     asm.movz(9, 0)
     asm.fcmp_d_zero(0)
-    non_neg = f"{fn_label}_nonneg"
     asm.b_cond("ge", non_neg)
     asm.movz(9, 1)
     asm.fneg_d(0, 0)
     asm.label(non_neg)
 
-    # Scaled integer = floor(d0 * 1e9 + 0.5)
-    asm.ldr_d_lit(1, scale_lbl)
-    asm.ldr_d_lit(2, half_lbl)
-    asm.fmadd_d(0, 0, 1, 2)  # d0 = d0 * 1e9 + 0.5
-    asm.fcvtzs_x_d(10, 0)  # x10 = rounded scaled uint64
+    # Guard finite values >= 9e18 against signed 64-bit int overflow
+    asm.ldr_d_lit(1, max_lbl)
+    asm.fcmp_d(0, 1)
+    asm.b_cond("mi", in_range)
+    asm.cbnz(9, neg_ovf)
+    emit_write_literal(asm, f"{fn_label}_s_ovf", b"overflow")
+    asm.b(ret_lbl)
+    asm.label(neg_ovf)
+    emit_write_literal(asm, f"{fn_label}_s_novf", b"-overflow")
+    asm.b(ret_lbl)
 
-    # Split into int_part (x11) and frac_part (x12) via udiv by 1_000_000_000
+    asm.label(in_range)
+    # Split integer part (x11) and fractional part (x12 in 0..999999999) without scaling overflow
+    asm.fcvtzs_x_d(11, 0)  # x11 = trunc(|d0|)
+    asm.scvtf_d_x(1, 11)
+    asm.fsub_d(1, 0, 1)  # d1 = frac in [0, 1)
+    asm.ldr_d_lit(2, scale_lbl)
+    asm.ldr_d_lit(3, half_lbl)
+    asm.fmadd_d(1, 1, 2, 3)  # d1 = frac * 1e9 + 0.5
+    asm.fcvtzs_x_d(12, 1)  # x12 = rounded fractional digits
     asm.mov_imm64(13, 1_000_000_000)
-    asm.udiv(11, 10, 13)  # x11 = int_part
-    asm.msub(12, 11, 13, 10)  # x12 = frac_part (0..999999999)
+    asm.cmp(12, 13)
+    asm.b_cond("lo", no_carry)
+    asm.sub(12, 12, 13)
+    asm.add_imm(11, 11, 1)
+    asm.label(no_carry)
 
     # Write backwards from SP + 63
     asm.add_imm(14, SP, 63)  # x14 = cursor (end of buffer)
@@ -185,6 +236,7 @@ def emit_print_f64_subroutine(asm: Arm64Asm, fn_label: str = "_print_f64") -> No
     asm.movz(16, SYS_WRITE)
     asm.svc(0x80)
 
+    asm.label(ret_lbl)
     asm.add_imm(SP, SP, 64)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
