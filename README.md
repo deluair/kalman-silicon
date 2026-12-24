@@ -143,6 +143,20 @@ Where `kalman-silicon` is **not** the right tool and where other implementations
 5. **High-Dimensional Factor Panels & Non-Diagonal $H$:** For large observation panels (e.g., FRED-MD with 120+ indicators), collapsed-observation methods (Jungbacker & Koopman 2015) and dense BLAS/LAPACK are architecturally better suited than scalar-loop univariate updates. For non-diagonal $H$, a one-time full-matrix Cholesky/LDL whitening works only on complete observations; under arbitrary missingness, whitening must be applied per observed submatrix $H_{t,\text{obs}}$ with the corresponding log-determinant Jacobian term.
 6. **Exact Diffuse Initialization, Time-Varying Matrices, & Platform Scope:** `kalman_arm64` supports stationary/known initialization and approximate diffuse initialization (e.g., $P_1 = 10^6 I$, verified to `<= 1.46e-10` on CPI smoothing), not the exact two-matrix diffuse recursion $(P_{*,t}, P_{\infty,t})$. System matrices are time-invariant within an evaluation, and the binary targets macOS ARM64 Mach-O (Apple Silicon M1–M5) exclusively.
 
+---
+
+## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
+
+> **Empirical Verdict (kalman-silicon):** **No — Rust / C (LLVM) with explicit NEON intrinsics is strictly better here (`0.58×` vs matched NEON-C / LLVM).** Clear LLVM win: matched NEON-C is 1.73× faster than raw ASM (248 vs 428 ms; 1.95× on 12-state) because Clang aggressively unrolls & pipelines small fixed-size matrix products. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers faster execution, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
+
+| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
+| :--- | :--- | :--- | :--- | :--- |
+| **Primary Workload** (`2,000-eval Coincident DFM Sweep (T=717, p=4, m=6)`) | **`428.3 ms`** (`1.00×`) | `248.0 ms` (**`0.58×`**) | `709.8 ms` (`1.66×`) | 1,815.0 ms (`4.2×` vs statsmodels KalmanFilter) |
+| **Binary Footprint & Imports** | **`16,633 B`**, `179` NEON/Q ops, **`0` libc/libm imports** | `34,208 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
+
+*Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
+
 ## License
 
 MIT License — see [`LICENSE`](LICENSE).
