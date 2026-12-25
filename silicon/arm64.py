@@ -267,6 +267,12 @@ class Arm64Asm:
         imms = lsb + width - 1
         self.emit(0xD3400000 | (lsb << 16) | (imms << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
 
+    def bfxil(self, rd: int, rn: int, lsb: int, width: int) -> None:
+        """BFXIL Xd, Xn, #lsb, #width (BFM bitfield extract and insert at low end)."""
+        assert 0 <= lsb < 64 and 1 <= width <= 64 - lsb
+        imms = lsb + width - 1
+        self.emit(0xB3400000 | (lsb << 16) | (imms << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+
     def cset(self, rd: int, cond: str) -> None:
         """CSET Xd, cond (CSINC Xd, XZR, XZR, invert(cond))."""
         inv_cc = COND[cond.lower()] ^ 1
@@ -276,6 +282,16 @@ class Arm64Asm:
         """CSEL Xd, Xn, Xm, cond."""
         cc = COND[cond.lower()]
         self.emit(0x9A800000 | (_check_reg(rm) << 16) | (cc << 12) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def csinc(self, rd: int, rn: int, rm: int, cond: str) -> None:
+        """CSINC Xd, Xn, Xm, cond."""
+        cc = COND[cond.lower()]
+        self.emit(0x9A800400 | (_check_reg(rm) << 16) | (cc << 12) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def cinc(self, rd: int, rn: int, cond: str) -> None:
+        """CINC Xd, Xn, cond (CSINC Xd, Xn, Xn, invert(cond))."""
+        inv_cc = COND[cond.lower()] ^ 1
+        self.emit(0x9A800400 | (_check_reg(rn) << 16) | (inv_cc << 12) | (_check_reg(rn) << 5) | _check_reg(rd))
 
     # ---------------- Memory (Integer, FP64 Scalar, NEON 128-bit Q) ----------------
 
@@ -436,6 +452,19 @@ class Arm64Asm:
         """STR Qt, [Xn], #simm9 (post-increment 128-bit NEON store)."""
         assert -256 <= simm9 <= 255
         self.emit(0x3C800400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+    def ldr_q_reg(self, qt: int, rn: int, rm: int) -> None:
+        """LDR Qt, [Xn, Xm] (register-offset 128-bit NEON load, byte offset in Xm)."""
+        self.emit(0x3CE06800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+    def str_q_reg(self, qt: int, rn: int, rm: int) -> None:
+        """STR Qt, [Xn, Xm] (register-offset 128-bit NEON store, byte offset in Xm)."""
+        self.emit(0x3CA06800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+    def st1_d_lane(self, vt: int, lane: int, rn: int) -> None:
+        """ST1 {Vt.D}[lane], [Xn] (store single FP64 lane 0 or 1 from NEON vector)."""
+        assert lane in (0, 1)
+        self.emit(0x0D008400 | (lane << 30) | (_check_reg(rn) << 5) | _check_reg(vt))
 
     def ldur_q(self, qt: int, rn: int, simm9: int = 0) -> None:
         """LDUR Qt, [Xn, #simm9] (unscaled 128-bit NEON load)."""
@@ -676,6 +705,11 @@ class Arm64Asm:
     def fcmp_d_zero(self, dn: int) -> None:
         self.emit(0x1E602008 | (_check_reg(dn) << 5))
 
+    def fcsel_d(self, dd: int, dn: int, dm: int, cond: str) -> None:
+        """FCSEL Dd, Dn, Dm, cond (branchless FP64 conditional select)."""
+        cc = COND[cond.lower()]
+        self.emit(0x1E600C00 | (_check_reg(dm) << 16) | (cc << 12) | (_check_reg(dn) << 5) | _check_reg(dd))
+
     def fcvtps_x_d(self, xd: int, dn: int) -> None:
         """FCVTPS Xd, Dn (FP64 -> signed 64-bit int, ceil toward +inf)."""
         self.emit(0x9E680000 | (_check_reg(dn) << 5) | _check_reg(xd))
@@ -817,6 +851,34 @@ class Arm64Asm:
     def fmla_2d(self, vd: int, vn: int, vm: int) -> None:
         """FMLA Vd.2D, Vn.2D, Vm.2D (2-wide FP64 SIMD fused multiply-accumulate)."""
         self.emit(0x4E60CC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def movi_2d_zero(self, vd: int) -> None:
+        """MOVI Vd.2D, #0 (dependency-breaking zero idiom on Apple Silicon)."""
+        self.emit(0x6F00E400 | _check_reg(vd))
+
+    def fmla_2d_elem(self, vd: int, vn: int, vm: int, lane: int = 0) -> None:
+        """FMLA Vd.2D, Vn.2D, Vm.D[lane] (indexed-element 2-wide FP64 FMA)."""
+        assert lane in (0, 1)
+        self.emit(0x4FC01000 | (_check_reg(vm) << 16) | (lane << 11) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmls_2d_elem(self, vd: int, vn: int, vm: int, lane: int = 0) -> None:
+        """FMLS Vd.2D, Vn.2D, Vm.D[lane] (indexed-element 2-wide FP64 FMS)."""
+        assert lane in (0, 1)
+        self.emit(0x4FC05000 | (_check_reg(vm) << 16) | (lane << 11) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmul_2d_elem(self, vd: int, vn: int, vm: int, lane: int = 0) -> None:
+        """FMUL Vd.2D, Vn.2D, Vm.D[lane] (indexed-element 2-wide FP64 FMUL)."""
+        assert lane in (0, 1)
+        self.emit(0x4FC09000 | (_check_reg(vm) << 16) | (lane << 11) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def faddp_2d_vec(self, vd: int, vn: int, vm: int) -> None:
+        """FADDP Vd.2D, Vn.2D, Vm.2D (pairwise sum of two 2D vectors -> 128-bit Vd)."""
+        self.emit(0x6E60D400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def dup_d_elem(self, dd: int, vn: int, lane: int = 1) -> None:
+        """MOV Dd, Vn.D[lane] (pure SIMD scalar lane extract without GP crossing)."""
+        assert lane in (0, 1)
+        self.emit(0x5E080400 | (lane << 20) | (_check_reg(vn) << 5) | _check_reg(dd))
 
     def fsqrt_2d(self, vd: int, vn: int) -> None:
         """FSQRT Vd.2D, Vn.2D"""
