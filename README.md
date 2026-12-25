@@ -25,7 +25,7 @@ It implements the **Koopman & Durbin (2000) univariate sequential Kalman filter*
 All numerical outputs are verified on public Federal Reserve Economic Data (**FRED**) against four independent oracles (full machine-readable receipts in [`benchmarks/results.json`](benchmarks/results.json)):
 1. **Python `statsmodels.tsa.statespace`** (`DynamicFactor`, `UnobservedComponents`, `KalmanFilter`/`KalmanSmoother` with `tolerance=0.0`, `filter_univariate=True`)
 2. **Strict IEEE-754 C Baseline** (`baselines/c/kalman_c.c`, compiled with `clang -O3 -mcpu=native -Wall -Wextra -Werror -lm`)
-3. **Reassociated 2-Row NEON-Intrinsics C Baseline** (`baselines/c/kalman_c_simd.c`, `<arm_neon.h>` + `restrict`, isolating reassociation/blocking from hand-encoded assembly)
+3. **Reassociated 2-Row NEON-Intrinsics C Baseline** (`baselines/c/kalman_c_simd.c`, compiled with `clang -O3 -mcpu=native -Wall -Wextra -Werror -lm`, `<arm_neon.h>` + `restrict`, isolating reassociation/blocking from hand-encoded assembly)
 4. **Saved StataNow 19.5 SE Receipt** (`dfactor` on the balanced 4-series panel; reproducible do-file in [`baselines/stata/verify_dfactor.do`](baselines/stata/verify_dfactor.do); Gate 4 verifies against the saved receipt `baselines/stata/stata_dfm_oracle.csv` & `stata_dfm_params.json`)
 
 | Model & Dataset | Dimensions `(T, p, m)` | Oracle | `|Δ ln L|` | `max |Δ a_{t\|t}|` | `max |Δ a_{t\|T}|` | Notes |
@@ -149,7 +149,7 @@ Where `kalman-silicon` is **not** the right tool and where other implementations
 
 > **Empirical Verdict (kalman-silicon):** **No — Rust / C (LLVM) with explicit NEON intrinsics is strictly better here (`0.58×` vs matched NEON-C / LLVM).** Clear LLVM win: matched NEON-C is 1.73× faster than raw ASM (248 vs 428 ms; 1.95× on 12-state) because Clang aggressively unrolls & pipelines small fixed-size matrix products. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers faster execution, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
 
-| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
+| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Strict IEEE-754 C (`-O3 -mcpu=native`) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
 | **Primary Workload** (`2,000-eval Coincident DFM Sweep (T=717, p=4, m=6)`) | **`428.3 ms`** (`1.00×`) | `248.0 ms` (**`0.58×`**) | `709.8 ms` (`1.66×`) | 1,815.0 ms (`4.2×` vs statsmodels KalmanFilter) |
 | **Binary Footprint & Imports** | **`16,633 B`**, `179` NEON/Q ops, **`0` libc/libm imports** | `34,208 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |

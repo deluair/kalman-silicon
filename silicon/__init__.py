@@ -1,1 +1,1 @@
-"""Pure raw ARM64 machine-code Stata reghdfe emitter (stdlib only, zero compiler/libc)."""
+"""Pure raw ARM64 + NEON machine-code state-space Kalman filter & smoother emitter (stdlib only, zero compiler/libc)."""

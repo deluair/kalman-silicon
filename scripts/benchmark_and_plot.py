@@ -9,7 +9,7 @@ Benchmarks (Apple Silicon native, zero extrapolation):
 
 Compares four engines fairly on identical inputs and parameter grids:
   - dist/kalman_arm64          (Raw ARM64 + 128-bit NEON, 0 libc/libm, inline Estrin ln)
-  - baselines/c/kalman_c_simd  (Reassociated + 2-row blocked NEON-intrinsics C, clang -O3, libm log)
+  - baselines/c/kalman_c_simd  (Reassociated + 2-row blocked NEON-intrinsics C, clang -O3 -mcpu=native, libm log)
   - baselines/c/kalman_c       (Strict IEEE-754 ordered-sum C, clang -O3 -mcpu=native, libm log)
   - statsmodels.tsa.statespace (Cython/BLAS: state-only smoother, direct KalmanFilter, DynamicFactor)
 """

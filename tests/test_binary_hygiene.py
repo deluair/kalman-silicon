@@ -9,7 +9,7 @@ import subprocess
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BINARY = REPO_ROOT / "dist" / "kalman_arm64"
 
-PRIVATE_PATH_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|\$HOME/dotfiles")
+PRIVATE_PATH_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|\$HOME/dotfiles")
 PERSONAL_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@(?!users\.noreply\.github\.com)[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 TEXT_SUFFIXES = {
